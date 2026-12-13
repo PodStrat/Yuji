@@ -87,7 +87,8 @@ import SwiftUI
     guard let preset = defaultModels.first(where: { $0.id == model.id }) else { return model }
     var merged = model
     if merged.category == nil { merged.category = preset.category }
-    // Refresh the old built-in wording for display while preserving custom catalog descriptions.
+    // Refresh built-in display copy without rewriting existing registries.
+    merged.summary = merged.summary?.replacingOccurrences(of: "语记只使用它的文字能力。", with: "")
     if let summary = preset.summary,
       merged.summary == nil || merged.summary == summary.replacingOccurrences(of: "任务", with: "技能") {
       merged.summary = summary
@@ -149,6 +150,20 @@ import SwiftUI
       operationMessage = "请分别选择语音和文字模型。"
       return
     }
+    prepare(pair, owner: owner, singleRole: nil)
+  }
+
+  func enable(_ model: LibraryModel, owner: VoiceApp) {
+    guard !running, !owner.busy, !owner.updates.relaunching else {
+      operationMessage = "请先结束当前操作。"
+      return
+    }
+    guard entries.contains(where: { $0.id == model.id && $0.role == model.role }),
+      activeIDs[model.role] != model.id else { return }
+    prepare([model], owner: owner, singleRole: model.role)
+  }
+
+  private func prepare(_ pair: [LibraryModel], owner: VoiceApp, singleRole: ModelRole?) {
     let recovery = NetworkRecovery()
     operation = .preparing
     operationMessage = "正在准备模型…"
@@ -163,7 +178,7 @@ import SwiftUI
         owner.updates.resumeIfIdle()
       }
       do {
-        await owner.prepareForModelRemoval()
+        await owner.prepareForModelRemoval(role: singleRole)
         for model in pair {
           try Task.checkCancellation()
           operationMessage = "正在准备 \(model.name)…"
@@ -197,8 +212,14 @@ import SwiftUI
           }
         }
         try Task.checkCancellation()
-        try ModelLibrary.select(pair)
-        operationMessage = "模型已启用，可以离线使用。"
+        if singleRole != nil, let model = pair.first {
+          try ModelLibrary.selectOnly(model)
+          choices[model.role] = model.id
+          operationMessage = "\(model.role.title)已切换"
+        } else {
+          try ModelLibrary.select(pair)
+          operationMessage = "模型已启用，可以离线使用。"
+        }
         owner.modelsDidChange()
       } catch {
         operationMessage =
@@ -321,28 +342,35 @@ struct ModelSettingsView: View {
   @State private var cleaningCache = false
   @State private var clearingDownloaded = false
 
-  private var selectedModels: [LibraryModel] {
-    settings.entries.filter { settings.choices[$0.role] == $0.id }
-  }
-
-  private var allActive: Bool {
-    selectedModels.count == ModelRole.allCases.count
-      && selectedModels.allSatisfy { settings.activeIDs[$0.role] == $0.id }
-  }
+  @State private var detailsModel: LibraryModel?
+  @State private var showOtherWriters = false
 
   private var writerPresets: [LibraryModel] { settings.writerPresets }
-
-  private func status(for model: LibraryModel) -> String {
-    if settings.activeIDs[model.role] == model.id { return "使用中" }
-    if settings.isInstalled(model) { return "已安装" }
-    return model.folder != nil ? "待导入" : "待下载"
+  private var otherWriters: [LibraryModel] {
+    let presets = Set(writerPresets.map(\.id))
+    return settings.entries.filter { $0.role == .writer && !presets.contains($0.id) }
   }
 
-  private var applyTitle: String {
-    if selectedModels.contains(where: { $0.repository != nil && !settings.isInstalled($0) }) {
-      return "下载并启用"
+  private func shortName(_ model: LibraryModel) -> String {
+    switch model.repository {
+    case "mlx-community/Qwen3-4B-Instruct-2507-4bit": "日常 4B"
+    case "mlx-community/Qwen3.5-9B-4bit": "进阶 9B"
+    case "mlx-community/Qwen3-ASR-0.6B-4bit": "轻量 0.6B"
+    case "mlx-community/Qwen3-ASR-1.7B-4bit": "高精度 1.7B"
+    default: model.name
     }
-    return "启用所选模型"
+  }
+
+  private func libraryDisplayName(_ local: LocalModel) -> String {
+    let catalogEntry = local.removableModel ?? settings.entries.first { $0.id == local.id }
+    if let catalogEntry { return shortName(catalogEntry) }
+    // Older model sets may not have a catalog ID. Match the stored preset name,
+    // not user-added names, and retain the separate storage badge.
+    let legacy = local.name.replacingOccurrences(of: "（旧版）", with: "")
+    let builtIn = settings.entries.first {
+      $0.name.hasPrefix(legacy + "（") && $0.role == local.roleHint && $0.userAdded != true
+    }
+    return builtIn.map(shortName) ?? local.name
   }
 
   private var storageSubtitle: String {
@@ -367,21 +395,36 @@ struct ModelSettingsView: View {
       }
     } content: {
       VStack(alignment: .leading, spacing: SettingsStyle.sectionGap) {
-        SettingsGroup("模型选择") {
-          ForEach(ModelRole.allCases, id: \.self) { role in
-            if role != ModelRole.allCases.first { Divider() }
-            modelRow(role)
-          }
-          if !allActive || settings.running || !settings.message.isEmpty {
-            Divider()
-            preparation.settingsRow()
-          }
+        if settings.running || !settings.message.isEmpty {
+          preparation
         }
-        presetHeader
         SettingsForm {
-          presetList
+          availableModels("语音识别", models: settings.entries.filter { $0.role == .speech })
+          availableModels("文字处理", models: writerPresets)
+          if !otherWriters.isEmpty {
+            DisclosureGroup("其他文字模型", isExpanded: $showOtherWriters) {
+              availableModels(nil, models: otherWriters)
+                .padding(.top, SettingsStyle.controlGap)
+            }
+          }
           library
         }
+      }
+    }
+    .sheet(item: $detailsModel) { model in
+      SettingsSheet(shortName(model)) {
+        Text(model.name).textSelection(.enabled)
+        if let repository = model.repository {
+          Text(repository).settingsNote().textSelection(.enabled)
+        }
+        if let revision = model.revision {
+          Text("版本 \(revision.prefix(12))").settingsNote().textSelection(.enabled)
+        }
+        if let summary = model.summary { Text(summary).settingsNote() }
+        if let ram = model.recommendedMemoryGB {
+          Label("建议内存 \(ram) GB", systemImage: "memorychip").settingsNote()
+        }
+        HStack { Spacer(); Button("完成") { detailsModel = nil }.keyboardShortcut(.defaultAction) }
       }
     }
     .sheet(isPresented: $adding) {
@@ -474,110 +517,52 @@ struct ModelSettingsView: View {
     }
   }
 
-  private func modelRow(_ role: ModelRole) -> some View {
-    let models = settings.entries.filter { $0.role == role }
-    let selected = selectedModels.first(where: { $0.role == role }).map { settings.enriched($0) }
-    return HStack(spacing: SettingsStyle.controlGap) {
-      Text(role.title).fixedSize()
-      Spacer()
+  private func availableModels(_ title: String?, models: [LibraryModel]) -> some View {
+    SettingsGroup(title) {
       if models.isEmpty {
-        Text("暂无可选模型").foregroundStyle(.secondary)
+        Text("暂无可用模型").settingsNote().settingsRow()
       } else {
-        if let selected { Text(status(for: selected)).settingsNote().fixedSize() }
-        Picker(role.title, selection: Binding(
-          get: { settings.choices[role] ?? "" }, set: { settings.choices[role] = $0 })
-        ) {
-          ForEach(models) { model in Text(model.name).tag(model.id) }
+        ForEach(models) { item in
+          if item.id != models.first?.id { Divider() }
+          availableModelRow(settings.enriched(item))
         }
-        .labelsHidden()
-        .frame(width: 280, alignment: .trailing)
-        .help(selected?.name ?? role.title)
-        .disabled(settings.running)
       }
-    }.settingsRow()
-  }
-
-  private var presetHeader: some View {
-    VStack(alignment: .leading, spacing: SettingsStyle.controlGap) {
-      Text("文字模型下载预设").font(.headline).accessibilityAddTraits(.isHeader)
-      Text("日常整理选轻量默认；长文、复杂改写和翻译可选通用进阶。")
-        .settingsNote()
     }
   }
 
-  private var presetList: some View {
-    SettingsGroup {
-      if writerPresets.isEmpty {
-        Text("暂无文字模型预设。").settingsNote().settingsRow()
-      } else {
-        ForEach(writerPresets) { model in
-          if model.id != writerPresets.first?.id { Divider() }
-          writerPresetRow(model)
-        }
-      }
-    }.disabled(settings.running)
-  }
-
-  private func writerPresetRow(_ model: LibraryModel) -> some View {
-    let active = settings.activeIDs[.writer] == model.id
-    let selected = settings.choices[.writer] == model.id
-    let installedSize = settings.installedSizeText(for: model)
-    let fit = ModelLibrary.memoryFit(for: model)
-    return HStack(alignment: .center, spacing: 12) {
-      VStack(alignment: .leading, spacing: 4) {
-        HStack(spacing: 6) {
-          Text(model.name)
-            .font(.callout.weight(.medium))
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .help(model.name)
-          if fit == .recommended {
-            badge("推荐本机", color: .green)
-          }
-          if let tags = model.tags {
-            ForEach(tags.prefix(3), id: \.self) { tag in
-              badge(tag, color: .secondary)
-            }
-          }
-        }
-        if let summary = model.summary {
-          Text(summary)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
-            .fixedSize(horizontal: false, vertical: true)
+  private func availableModelRow(_ model: LibraryModel) -> some View {
+    let active = settings.activeIDs[model.role] == model.id
+    let installed = settings.isInstalled(model)
+    let action = installed ? "启用" : (model.folder != nil ? "导入并启用" : "下载并启用")
+    return HStack(spacing: SettingsStyle.controlGap) {
+      VStack(alignment: .leading, spacing: 3) {
+        Text(shortName(model)).font(.callout.weight(.medium)).lineLimit(1)
+        if let size = settings.installedSizeText(for: model) ?? model.estimatedDownloadText {
+          Text(installed ? size : "下载约 \(size)").settingsNote().monospacedDigit()
         }
       }
       Spacer(minLength: 8)
-      VStack(alignment: .trailing, spacing: 2) {
-        if let size = installedSize ?? model.estimatedDownloadText {
-          Text(installedSize != nil ? "已下载 \(size)" : "约 \(size)")
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(installedSize != nil ? .primary : .secondary)
-        }
-        if let mem = model.recommendedMemoryGB {
-          Text("\(mem) GB+ 内存")
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(fit == .tight ? Color.orange : Color.secondary)
-        }
+      if ModelLibrary.memoryFit(for: model) == .tight, let ram = model.recommendedMemoryGB {
+        Label("建议 \(ram) GB 内存", systemImage: "exclamationmark.triangle")
+          .font(SettingsStyle.note).foregroundStyle(.orange).fixedSize()
       }
+      Button { detailsModel = model } label: {
+        Label("详情", systemImage: "info.circle").labelStyle(.iconOnly)
+      }
+      .buttonStyle(.borderless)
+      .help("查看" + shortName(model) + "详情")
+      .accessibilityLabel("查看" + shortName(model) + "详情")
       Group {
         if active {
           Label("使用中", systemImage: "checkmark.circle.fill")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.green)
-        } else if selected {
-          Text("已选中")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(Color.accentColor)
+            .font(.callout.weight(.medium)).foregroundStyle(.green)
         } else {
-          Button("选用") { settings.choices[.writer] = model.id }
-            .controlSize(.small)
+          Button(action) { settings.enable(model, owner: owner) }
+            .accessibilityLabel(action + shortName(model))
+            .disabled(settings.running)
         }
-      }
-      .frame(width: 68, alignment: .trailing)
-    }
-    .padding(.vertical, 9)
+      }.frame(minWidth: 105, alignment: .trailing)
+    }.settingsRow()
   }
 
   private func badge(_ text: String, color: Color) -> some View {
@@ -603,10 +588,6 @@ struct ModelSettingsView: View {
         Spacer(minLength: 8)
         if settings.operation == .preparing {
           Button("取消准备") { settings.cancel() }.fixedSize()
-        } else if !allActive {
-          Button(applyTitle) { settings.apply(owner) }
-            .buttonStyle(.borderedProminent)
-            .disabled(settings.running || selectedModels.count != ModelRole.allCases.count)
         }
       }
       if settings.running, let value = settings.progress {
@@ -627,9 +608,6 @@ struct ModelSettingsView: View {
           Text(storageSubtitle).settingsNote().monospacedDigit()
         }
         Spacer()
-        if settings.storageSummary.canCleanCache {
-          Button("清理缓存…") { cleaningCache = true }.fixedSize()
-        }
         Menu("添加模型") {
           Button("从 Hugging Face 添加…") {
             role = .writer
@@ -663,7 +641,7 @@ struct ModelSettingsView: View {
           ForEach(settings.localModels, id: \.directory) { local in
             if local.directory != settings.localModels.first?.directory { Divider() }
             HStack(spacing: SettingsStyle.controlGap) {
-              Text(local.name).lineLimit(1).truncationMode(.middle).help(local.name)
+              Text(libraryDisplayName(local)).lineLimit(1).truncationMode(.middle).help(local.name)
               if local.storage == .legacySet {
                 badge("旧版目录", color: .secondary)
               }

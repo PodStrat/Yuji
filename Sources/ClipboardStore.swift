@@ -53,7 +53,7 @@ struct ClipboardEntry: Identifiable, Equatable {
       } else {
         switch voiceMode {
         case "translate": label = "翻译"
-        case "rewrite": label = "语音任务"
+        case "rewrite": label = "语音指令"
         default: label = "听写"
         }
       }

@@ -41,7 +41,7 @@ struct FileRequirements: Sendable {
   private static let edge = try! NSRegularExpression(
     pattern: #"(?i)(最长边|长边|最大边|宽度?|高度?|long(?:est)?\s*edge|width|height)\s*(?:调整|缩小|限制|设|不超过|最多|最大|至多|小于等于|上限|到|至|在|为|=|:|：|\s){0,12}(\d+)\s*(?:像素|px)?"#)
   private static let sourceWords = #"输入|原始|原图|源图|源文件|原文件|读入|读取|input|source|original|from"#
-  private static let outputWords = #"合并成|合并为|拼成|拼接成|合成|整合成|汇总成|输出|另存|导出|写入|保存为|换成|换为|转为|转成|转换为|转换成|转到|转|改为|改成|压缩(?:为|到|至|成|成了)|压到|压至|缩小到|缩放到|调整到|提取到|限制在|目标|生成|output|export|save as|convert to|into|\bto\b|→|->"#
+  private static let outputWords = #"合并成|合并为|拼成|拼接成|合成|整合成|汇总成|输出|另存|导出|写入|保存为|换成|换为|转为|转成|转换为|转换成|转到|转|改为|改成|压缩(?:为|到|至|成|成了)|压成|压到|压至|缩小到|缩放到|调整到|提取到|限制在|目标|生成|output|export|save as|convert to|into|\bto\b|→|->"#
 
   init(_ instruction: String) throws {
     guard instruction.utf8.count <= 6000 else { throw VoiceError("要求过长，请精简文件处理指令") }
@@ -67,7 +67,7 @@ struct FileRequirements: Sendable {
       default: raw
       }
     }
-    keepDimensions = matches(text, #"(?:保持|保留|维持)(?:图片|图像|原始|原有|原|像素|\s)*(?:尺寸|大小不变|宽高|分辨率)|(?:尺寸|宽高|分辨率)不变|(?:不要|不能|不允许|禁止|不得|不)(?:缩放|改变尺寸|调整尺寸|缩小)|(?:keep|preserve) (?:original )?(?:dimensions|resolution)|no resiz"#)
+    keepDimensions = matches(text, #"(?:保持|保留|维持)(?:图片|图像|原始|原有|原|像素|\s)*(?:尺寸|大小不变|宽高|分辨率)|(?:尺寸|宽高|分辨率)不变|(?:不要|不能|不允许|禁止|不得|不用|无需|别|不)(?:缩放|(?:改变|更改|修改|调整|改动)(?:原有|原始|原)?(?:尺寸|大小|宽高|分辨率)|缩小)|(?:keep|preserve) (?:original )?(?:dimensions|resolution)|no resiz"#)
     textInput = matches(text, #"文本文件|文字文件|名单|按行|utf-?8|每行|text file"#)
     shrinkOnly = matches(text, #"缩小|只缩|不要放大|不放大|do not enlarge|downsize|shrink"#)
     whiteBackground = !matches(text, #"(?:黑|红|蓝|绿|黄|紫|粉|橙|灰|青|棕|彩|指定|自定义)色?(?:底|背景)|背景(?:色)?(?:改为|设为|换成|为)?(?:黑|红|蓝|绿|黄|紫|粉|橙|灰|青|棕)|#[0-9a-f]{6}|(?:black|red|blue|green|yellow|gray|grey|pink|orange|purple) background|透明.{0,10}(?:红|蓝|绿|黑)色"#)

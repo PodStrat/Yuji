@@ -4,6 +4,16 @@ import Darwin
 MemoryProfile.ensureApplied()
 
 let arguments = Array(CommandLine.arguments.dropFirst())
+if arguments.count == 2, arguments[0] == "--preview-settings", let pane = SettingsPane(rawValue: arguments[1]) {
+  MainActor.assumeIsolated {
+    let application = NSApplication.shared
+    application.setActivationPolicy(.regular)
+    let owner = VoiceApp()
+    owner.previewSettings(pane)
+    withExtendedLifetime(owner) { application.run() }
+  }
+  exit(0)
+}
 if arguments == ["--check-python-runtime"] {
   Task {
     do { try await PythonRuntimeCheck.run(); exit(0) }
@@ -37,11 +47,12 @@ if arguments.count == 3,
   }
   dispatchMain()
 }
-if arguments.count == 2, ["--evaluate", "--evaluate-drafts"].contains(arguments[0]) {
+if [2, 3].contains(arguments.count), ["--evaluate", "--evaluate-drafts"].contains(arguments[0]) {
   Task {
     do {
-      if arguments[0] == "--evaluate-drafts" { try await Evaluation.drafts(arguments[1]) }
-      else { try await Evaluation.run([arguments[1]]) }
+      let modelDirectory = arguments.count == 3 ? URL(fileURLWithPath: arguments[2], isDirectory: true) : nil
+      if arguments[0] == "--evaluate-drafts" { try await Evaluation.drafts(arguments[1], modelDirectory: modelDirectory) }
+      else { try await Evaluation.run([arguments[1]], speechModelDirectory: modelDirectory) }
       exit(0)
     } catch {
       FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))

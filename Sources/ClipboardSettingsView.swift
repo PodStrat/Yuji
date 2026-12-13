@@ -69,61 +69,73 @@ struct ClipboardCaptureSettingsView: View {
   @State private var confirmingIgnoreReset = false
 
   var body: some View {
-    SettingsGroup("剪贴板") {
-      captureToggle("自动收录系统剪贴板", isOn: $manager.captureSystemClipboard)
-      Divider()
-      captureToggle("收录语记成稿", isOn: $manager.captureVoiceOutputs)
-      Divider()
-      captureToggle("暂停收录", isOn: $manager.isPaused)
-        .help("恢复后不会补录暂停期间的内容")
-
-      if !manager.ignoredBundleIDs.isEmpty {
-        Divider()
-        DisclosureGroup("旧版排除应用（\(manager.ignoredBundleIDs.count)）") {
-          VStack(alignment: .leading, spacing: SettingsStyle.controlGap) {
-            Text("保留排除名单时，无法确认来源的复制不会收录。").settingsNote()
-            Text(manager.ignoredBundleIDs.joined(separator: "\n"))
-              .font(SettingsStyle.note.monospaced())
-              .textSelection(.enabled)
-            Button("重置旧版名单…", role: .destructive) { confirmingIgnoreReset = true }
-          }.padding(.top, SettingsStyle.controlGap)
-        }.settingsRow()
-      }
-      Divider()
-      HStack {
-        Text("保留条数")
+    VStack(alignment: .leading, spacing: SettingsStyle.controlGap) {
+      HStack(spacing: SettingsStyle.controlGap) {
+        Text("剪贴板").font(.headline).accessibilityAddTraits(.isHeader)
         Spacer()
-        Picker("保留条数", selection: Binding(
-          get: { manager.historyLimit }, set: requestHistoryLimit
-        )) {
-          ForEach(ClipboardStore.historyLimitOptions, id: \.self) { limit in
-            Text("\(limit) 条").tag(limit)
-          }
+        let enabled = manager.captureSystemClipboard || manager.captureVoiceOutputs
+        Label(manager.isPaused ? "已暂停" : (enabled ? "收录中" : "未开启"),
+          systemImage: manager.isPaused ? "pause.circle" : (enabled ? "checkmark.circle" : "minus.circle"))
+          .settingsNote()
+        if enabled || manager.isPaused {
+          Button(manager.isPaused ? "恢复" : "暂停") { manager.isPaused.toggle() }
+            .help("恢复后不会补录暂停期间的内容")
+            .accessibilityLabel(manager.isPaused ? "恢复剪贴板收录" : "暂停剪贴板收录")
         }
-        .labelsHidden()
-        .fixedSize()
-        .help("历史仅保存在本机，置顶记录也计入保留条数")
-      }.settingsRow()
-      Divider()
-      HStack(spacing: SettingsStyle.controlGap) {
-        Text("剪贴板历史快捷键")
-        Spacer()
-        ShortcutValue(shortcut: keys.bindings.clipboard)
-        Button("更改", action: onEditShortcut)
-          .accessibilityLabel("更改剪贴板历史快捷键")
-      }.settingsRow()
-      Divider()
-      HStack(spacing: SettingsStyle.controlGap) {
-        let sizeText = ByteCountFormatter.string(
-          fromByteCount: storageBytes, countStyle: .file)
-        Text("共 \(manager.store.entries.count) 条 · \(sizeText)").settingsNote()
-        Spacer()
-        Button("查看历史", action: onViewHistory)
-        Button("清空历史…", role: .destructive) { confirmingClear = true }
-          .disabled(manager.store.entries.isEmpty)
-      }.settingsRow()
-      if let error = manager.store.storageError {
-        Text(error).font(SettingsStyle.note).foregroundStyle(.red).settingsRow()
+      }
+      SettingsGroup {
+        captureToggle("自动收录系统剪贴板", isOn: $manager.captureSystemClipboard)
+        Divider()
+        captureToggle("收录语记成稿", isOn: $manager.captureVoiceOutputs)
+
+        if !manager.ignoredBundleIDs.isEmpty {
+          Divider()
+          DisclosureGroup("旧版排除应用（\(manager.ignoredBundleIDs.count)）") {
+            VStack(alignment: .leading, spacing: SettingsStyle.controlGap) {
+              Text("保留排除名单时，无法确认来源的复制不会收录。").settingsNote()
+              Text(manager.ignoredBundleIDs.joined(separator: "\n"))
+                .font(SettingsStyle.note.monospaced())
+                .textSelection(.enabled)
+              Button("重置旧版名单…", role: .destructive) { confirmingIgnoreReset = true }
+            }.padding(.top, SettingsStyle.controlGap)
+          }.settingsRow()
+        }
+        Divider()
+        HStack {
+          Text("保留条数")
+          Spacer()
+          Picker("保留条数", selection: Binding(
+            get: { manager.historyLimit }, set: requestHistoryLimit
+          )) {
+            ForEach(ClipboardStore.historyLimitOptions, id: \.self) { limit in
+              Text("\(limit) 条").tag(limit)
+            }
+          }
+          .labelsHidden()
+          .fixedSize()
+          .help("历史仅保存在本机，置顶记录也计入保留条数")
+        }.settingsRow()
+        Divider()
+        HStack(spacing: SettingsStyle.controlGap) {
+          Text("剪贴板历史快捷键")
+          Spacer()
+          ShortcutValue(shortcut: keys.bindings.clipboard)
+          Button("前往快捷键", action: onEditShortcut)
+            .accessibilityLabel("更改剪贴板历史快捷键")
+        }.settingsRow()
+        Divider()
+        HStack(spacing: SettingsStyle.controlGap) {
+          let sizeText = ByteCountFormatter.string(
+            fromByteCount: storageBytes, countStyle: .file)
+          Text("共 \(manager.store.entries.count) 条 · \(sizeText)").settingsNote()
+          Spacer()
+          Button("查看历史", action: onViewHistory)
+          Button("清空历史…", role: .destructive) { confirmingClear = true }
+            .disabled(manager.store.entries.isEmpty)
+        }.settingsRow()
+        if let error = manager.store.storageError {
+          Text(error).font(SettingsStyle.note).foregroundStyle(.red).settingsRow()
+        }
       }
     }
     .task(id: manager.store.entries) {

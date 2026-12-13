@@ -2,6 +2,8 @@ import SwiftUI
 
 struct ShortcutSettings: View {
   @ObservedObject var keys: Hotkeys
+  @ObservedObject var owner: VoiceApp
+  @AppStorage("didTryVoiceInstruction") private var didTryVoiceInstruction = false
 
   var body: some View {
     SettingsPage(.shortcuts) {
@@ -15,7 +17,9 @@ struct ShortcutSettings: View {
           }
           ShortcutRow(keys: keys, action: .clipboard, shortcut: keys.bindings.clipboard)
         }
-        Text("选中文字或 Finder 中的文件，按「语音任务」快捷键说出要求。没有选区时，直接说要写什么。").settingsNote()
+        if !didTryVoiceInstruction || owner.voicePractice != .idle {
+          instructionPractice
+        }
         if keys.usesFn {
           FnKeyHint(
             message: "如果按 Fn 会触发系统听写或表情面板，请将地球仪键或 Fn 键设为「不执行任何操作」。",
@@ -23,6 +27,32 @@ struct ShortcutSettings: View {
         }
       }
     }
+  }
+  private var instructionPractice: some View {
+    SettingsGroup("练习语音指令") {
+      VStack(alignment: .leading, spacing: SettingsStyle.controlGap) {
+        HStack(spacing: SettingsStyle.controlGap) {
+          Text(VoiceApp.voicePracticeSample)
+          Spacer()
+          switch owner.voicePractice {
+          case .recording: Button("完成录音") { owner.startVoicePractice() }
+          case .processing: ProgressView().controlSize(.small); Button("取消") { owner.cancelVoicePractice() }
+          case .idle, .result, .failed: Button(didTryVoiceInstruction ? "再试一次" : "试一次") { owner.startVoicePractice() }
+          }
+        }
+        switch owner.voicePractice {
+        case .idle: Text("例如说「把这句话改得客气一点」。结果只显示在这里，不会粘贴。").settingsNote()
+        case .recording: Text("正在录音").settingsNote()
+        case .processing: Text("正在改写示例").settingsNote()
+        case .result(let text): Text(text).textSelection(.enabled)
+        case .failed(let message): Text(message).settingsNote()
+        }
+      }.settingsRow()
+    }
+    .onChange(of: owner.voicePractice) { _, value in
+      if case .result = value { didTryVoiceInstruction = true }
+    }
+    .onDisappear { owner.cancelVoicePractice() }
   }
 }
 
@@ -44,7 +74,12 @@ struct ShortcutValue: View {
 
   var body: some View {
     if let shortcut {
-      Text(shortcut.title).font(SettingsStyle.label).fixedSize(horizontal: false, vertical: true)
+      HStack(spacing: 4) {
+        Text(shortcut.title).font(SettingsStyle.label)
+        if let symbols = shortcut.auxiliarySymbols {
+          Text(symbols).settingsNote().accessibilityHidden(true)
+        }
+      }.fixedSize(horizontal: false, vertical: true)
     } else {
       Text("未设置").foregroundStyle(.secondary)
     }

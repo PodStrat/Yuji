@@ -9,7 +9,7 @@ enum VoiceMode: String, CaseIterable {
     switch self {
     case .dictate: "听写"
     case .translate: "翻译"
-    case .rewrite: "语音任务"
+    case .rewrite: "语音指令"
     }
   }
 }
@@ -30,8 +30,8 @@ enum ShortcutModifier: UInt16, Codable, CaseIterable {
   var title: String {
     switch self {
     case .fn: "Fn"
-    case .leftControl: "左 ⌃"
-    case .rightControl: "右 ⌃"
+    case .leftControl: "左 Control"
+    case .rightControl: "右 Control"
     case .leftOption: "左 ⌥"
     case .rightOption: "右 ⌥"
     case .leftShift: "左 ⇧"
@@ -72,6 +72,25 @@ struct Shortcut: Codable, Hashable {
   }
 
   var title: String { keyTitles.joined(separator: " + ") }
+
+  var menuTitle: String {
+    var parts = ShortcutModifier.allCases.filter(modifiers.contains).map { modifier in
+      switch modifier {
+      case .leftControl: "左⌃"
+      case .rightControl: "右⌃"
+      default: modifier.title
+      }
+    }
+    if let key { parts.append(Self.keyName(key)) }
+    return parts.joined(separator: " + ")
+  }
+
+  var auxiliarySymbols: String? {
+    let symbols = ShortcutModifier.allCases.filter(modifiers.contains).compactMap { modifier in
+      modifier == .leftControl || modifier == .rightControl ? "⌃" : nil
+    }
+    return symbols.isEmpty ? nil : Array(Set(symbols)).joined(separator: " ")
+  }
 
   var typingAction: String? {
     guard modifiers.isEmpty, let key else { return nil }

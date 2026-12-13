@@ -497,6 +497,17 @@ enum ModelLibrary {
     try JSONEncoder().encode(ids).write(to: file, options: .atomic)
   }
 
+  // Settings switch one role at a time. Do not install or rewrite the other role,
+  // including when it still relies on the bundled or legacy default.
+  static func selectOnly(_ model: LibraryModel, to file: URL = selection) throws {
+    var ids: [String: String] = [:]
+    if FileManager.default.fileExists(atPath: file.path) {
+      ids = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: file))
+    }
+    ids[model.role.rawValue] = model.id
+    try JSONEncoder().encode(ids).write(to: file, options: .atomic)
+  }
+
   private static func pruneDownloadBlobs(matching inodes: Set<FileIdentity>, library: URL) {
     guard !inodes.isEmpty else { return }
     let fm = FileManager.default

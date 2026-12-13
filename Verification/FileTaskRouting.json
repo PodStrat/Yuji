@@ -1,9 +1,25 @@
 {
   "cases": [
-    {"request": "不用合并，逐个转成 PNG", "finderFile": true, "expected": "file"},
-    {"request": "不要修改尺寸，压缩到 150KB", "finderFile": true, "expected": "file"},
-    {"request": "Do not merge, convert to PNG", "finderFile": true, "expected": "file"},
-    {"request": "翻成日语", "finderFile": true, "expected": "ignore"},
+    {
+      "request": "不用合并，逐个转成 PNG",
+      "finderFile": true,
+      "expected": "file"
+    },
+    {
+      "request": "不要修改尺寸，压缩到 150KB",
+      "finderFile": true,
+      "expected": "file"
+    },
+    {
+      "request": "Do not merge, convert to PNG",
+      "finderFile": true,
+      "expected": "file"
+    },
+    {
+      "request": "翻成日语",
+      "finderFile": true,
+      "expected": "ignore"
+    },
     {
       "request": "改写成英文",
       "finderFile": true,
@@ -53,6 +69,41 @@
       "request": "先不要压缩照片",
       "expected": "ignore",
       "finderFile": true
+    },
+    {
+      "request": "不用合并逐个转成 PNG",
+      "finderFile": true,
+      "expected": "file"
+    },
+    {
+      "request": "不要修改尺寸压缩到 150KB",
+      "finderFile": true,
+      "expected": "file"
+    },
+    {
+      "request": "把照片压成 JPG，不用翻译文件名",
+      "finderFile": true,
+      "expected": "file"
+    },
+    {
+      "request": "不用合并",
+      "finderFile": true,
+      "expected": "ignore"
+    },
+    {
+      "request": "取消操作，不用转成 PNG",
+      "finderFile": true,
+      "expected": "ignore"
+    },
+    {
+      "request": "把照片转成 PNG，再翻译里面的文字",
+      "finderFile": true,
+      "expected": "ignore"
+    },
+    {
+      "request": "“把照片转成 PNG”",
+      "finderFile": true,
+      "expected": "ignore"
     }
   ]
 }

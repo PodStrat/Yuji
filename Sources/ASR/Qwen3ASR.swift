@@ -932,8 +932,9 @@ public class Qwen3ASRModel: Module {
                 checkRepeatedWord: useCalibratedDecoder && checkRepeatedWord)
         }
         var result = try decode(audio, language: nil)
-        if result.triedMixedLanguage && !containsChineseAndEnglish(result.text) {
-            result = try decode(audio, language: "English")
+        if result.triedMixedLanguage && SpeechTextPolicy.retryEnglishAfterAmbiguousHeader(result.text) {
+            let english = try decode(audio, language: "English")
+            if SpeechTextPolicy.acceptEnglishRetry(english.text, original: result.text) { result = english }
         }
         if let alternative = result.polarityAlternative {
             // Re-listen only if negation nearly tied the first of two identical tokens.
@@ -1089,10 +1090,7 @@ public class Qwen3ASRModel: Module {
             triedMixedLanguage: triedMixedLanguage, polarityAlternative: alternativeText)
     }
 
-    private func containsChineseAndEnglish(_ text: String) -> Bool {
-        text.range(of: #"[A-Za-z]{2}"#, options: .regularExpression) != nil
-            && text.unicodeScalars.contains { (0x3400...0x9fff).contains($0.value) }
-    }
+
 
     private func spokenUnits(_ text: String) -> String {
         String(text.lowercased().unicodeScalars.filter(CharacterSet.alphanumerics.contains))

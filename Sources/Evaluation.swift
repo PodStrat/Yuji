@@ -3,8 +3,8 @@ import AppKit
 import MLX
 
 struct Evaluation {
-  static func drafts(_ path: String) async throws {
-    enum Mode: String, Decodable { case dictate, rewrite }
+  static func drafts(_ path: String, modelDirectory: URL? = nil) async throws {
+    enum Mode: String, Decodable { case dictate, translate, rewrite }
     struct Input: Decodable {
       let tag: String, raw: String, lang: String
       let mode: Mode?
@@ -12,32 +12,37 @@ struct Evaluation {
       let selection: String?
     }
     let rows = try JSONDecoder().decode([Input].self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-    let writer = Writer()
+    let writer = Writer(evaluationDirectory: modelDirectory)
     for row in rows {
       let start = now()
       var record: [String: Any] = ["tag": row.tag, "raw": row.raw]
-      if row.mode == .rewrite {
-        if let selection = row.selection, !selection.isEmpty {
-          record["dictation_route"] = "rewrite"
-          record["text"] = try await writer.rewrite(selection, instruction: row.raw)
-        } else if let text = try await writer.compose(row.raw) {
-          record["dictation_route"] = "compose"
-          record["text"] = text
+      do {
+        if row.mode == .rewrite {
+          if let selection = row.selection, !selection.isEmpty {
+            record["dictation_route"] = "rewrite"
+            record["text"] = try await writer.rewrite(selection, instruction: row.raw)
+          } else if let text = try await writer.compose(row.raw) {
+            record["dictation_route"] = "compose"
+            record["text"] = text
+          } else {
+            record["dictation_route"] = "needs_input"
+          }
         } else {
-          record["dictation_route"] = "needs_input"
+          let mode: VoiceMode = row.mode == .translate ? .translate : .dictate
+          record["dictation_route"] = mode == .translate ? "translate" : "writer"
+          record["text"] = try await writer.draft(Transcript(text: row.raw, language: row.lang),
+            mode: mode, hints: row.hints ?? "")
         }
-      } else {
-        record["dictation_route"] = "writer"
-        record["text"] = try await writer.draft(Transcript(text: row.raw, language: row.lang),
-          mode: .dictate, hints: row.hints ?? "")
+      } catch {
+        record["error"] = error.localizedDescription
       }
       record["draft_s"] = now() - start
       FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: record) + Data([10]))
     }
   }
 
-  static func run(_ args: [String]) async throws {
-    let asr = SpeechEngine()
+  static func run(_ args: [String], speechModelDirectory: URL? = nil) async throws {
+    let asr = SpeechEngine(evaluationDirectory: speechModelDirectory)
     let writer = Writer()
     let list =
       try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[0])))
@@ -369,6 +374,9 @@ enum PipelineCheck {
   }
 
   static func run() async throws {
+    let compact = try FileRequirements("不要修改尺寸压缩到 150KB")
+    try check(compact.keepDimensions && compact.byteLimit == 150_000,
+      "Negated resize must become an enforced constraint, even without a comma")
     let window = hanningWindow(size: 400)
     for length in [0, 1, 27, 81, 133, 160, 200, 201] {
       let frames = stft(audio: MLXArray.zeros([length]), window: window, nFft: 400, hopLength: 160)
@@ -549,6 +557,7 @@ enum PipelineCheck {
     try check(LoginItemAction.resolve(enabled: true, status: .notRegistered) == .register,
       "Turning on a new login item must register it")
 
+    try checkSingleRoleSelection(speech: m17b, fallback: m06b, writer: m4b)
     try checkModelDeletionAndCleanup(large: m17b, small: m06b, writer: m4b)
 
     let result = [
@@ -559,6 +568,30 @@ enum PipelineCheck {
     ] as [String: Any]
     let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
     FileHandle.standardOutput.write(data + Data([10]))
+  }
+
+  private static func checkSingleRoleSelection(speech: LibraryModel, fallback: LibraryModel, writer: LibraryModel) throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("yuji-role-selection-\(UUID()).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    try ModelLibrary.select([speech], to: file)
+    try ModelLibrary.selectOnly(writer, to: file)
+    try check(ModelLibrary.selectedID(.speech, from: file) == speech.id, "Writer selection changed speech")
+    try check(ModelLibrary.selectedID(.writer, from: file) == writer.id, "Writer was not activated")
+    try ModelLibrary.selectOnly(fallback, to: file)
+    try check(ModelLibrary.selectedID(.writer, from: file) == writer.id, "Speech selection changed Writer")
+    try check(ModelLibrary.selectedID(.speech, from: file) == fallback.id, "Speech was not activated")
+    try FileManager.default.removeItem(at: file)
+    try ModelLibrary.selectOnly(writer, to: file)
+    try check(ModelLibrary.selectedID(.speech, from: file) == nil, "A missing role must continue using its default")
+    let broken = Data("{".utf8)
+    try broken.write(to: file)
+    do {
+      try ModelLibrary.selectOnly(writer, to: file)
+      throw VoiceError("A damaged selection must not be overwritten")
+    } catch is DecodingError {
+      let onDisk = try Data(contentsOf: file)
+      try check(onDisk == broken, "A damaged selection file was changed")
+    }
   }
 
   private static func checkResilientCatalog(builtIn: [LibraryModel], custom: LibraryModel) throws {

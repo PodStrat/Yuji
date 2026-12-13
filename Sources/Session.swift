@@ -9,6 +9,7 @@ private enum CapturePurpose {
   case files([TaskFile])
   case rewrite(RewriteSelection)
   case compose(caret: EditTarget?, clipboardVersion: Int)
+  case practice
 }
 
 @MainActor private final class Capture {
@@ -22,7 +23,7 @@ private enum CapturePurpose {
       return Task.detached(priority: .userInitiated) { [app, recognitionContext] in
         vocab.recognitionTerms(app: app, context: recognitionContext)
       }
-    case .rewrite, .compose, .files:
+    case .rewrite, .compose, .files, .practice:
       return Task { [] }
     }
   }()
@@ -38,6 +39,10 @@ private enum CapturePurpose {
     self.origin = origin
     self.app = origin?.bundleIdentifier ?? ""
   }
+}
+
+enum VoicePracticeState: Equatable {
+  case idle, recording, processing, result(String), failed(String)
 }
 
 @MainActor final class VoiceApp: NSObject, NSApplicationDelegate, NSMenuDelegate, ObservableObject {
@@ -67,6 +72,10 @@ private enum CapturePurpose {
   @Published var permissionsReady = false
   private var statusVoiceItems: [NSMenuItem] = []
   private var statusClipboardItem: NSMenuItem?
+  private var statusStateItem: NSMenuItem?
+  private(set) var settingsPreview = false
+  @Published private(set) var voicePractice: VoicePracticeState = .idle
+  static let voicePracticeSample = "把设计稿发给我，今天下班前要。"
   private var statusUpdateItem: NSMenuItem?
   var busy: Bool { modelSettings.running || selectionTask != nil || active != nil || working != nil }
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -80,30 +89,7 @@ private enum CapturePurpose {
       if name.hasPrefix("local.yuji.upgrade.") { NSPasteboard(name: .init(name)).releaseGlobally() }
       UserDefaults.standard.removeObject(forKey: "updateDraftHandoff")
     }
-    status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    let menuIcon = Bundle.main.url(forResource: "MenuBarIcon", withExtension: "svg")
-      .flatMap { NSImage(contentsOf: $0) }
-    menuIcon?.size = NSSize(width: 18, height: 18)
-    menuIcon?.isTemplate = true
-    menuIcon?.accessibilityDescription = "语记"
-    status.button?.image =
-      menuIcon ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: "语记")
-    status.button?.toolTip = "语记 · 本地语音输入"
-    let menu = NSMenu()
-    @discardableResult func item(_ title: String, _ action: Selector) -> NSMenuItem {
-      let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
-      i.target = self
-      menu.addItem(i)
-      return i
-    }
-    statusVoiceItems = [
-      item("开始听写", #selector(menuDictate)),
-      item("中英互译", #selector(menuTranslate)),
-      item("语音任务", #selector(menuRewrite)),
-    ]
-    menu.addItem(.separator())
-    statusClipboardItem = item("剪贴板历史", #selector(menuClipboard))
-    menu.addItem(.separator())
+    let hasCustomMenuIcon = installStatusMenu()
     ScriptPackageManager.shared.onDownload = { [weak self] name, fraction in
       guard let self else { return }
       filePanel.packageDownload(name: name, fraction: fraction)
@@ -112,15 +98,6 @@ private enum CapturePurpose {
       }
     }
     ScriptPackageManager.shared.onDownloadEnd = { [weak self] in self?.filePanel.packageDownloadEnded() }
-    let settingsItem = item("设置…", #selector(showSettings))
-    settingsItem.keyEquivalent = ","
-    statusUpdateItem = item("检查更新…", #selector(checkForUpdates))
-    item("退出语记", #selector(quit))
-    menu.autoenablesItems = false
-    menu.delegate = self
-    keys.bindingsChanged = { [weak self] in self?.refreshStatusMenu() }
-    refreshStatusMenu()
-    status.menu = menu
     ClipboardTransaction.onIgnoreChangeCount = { [weak clipboard] count in
       clipboard?.ignoreChangeCount(count)
     }
@@ -156,7 +133,7 @@ private enum CapturePurpose {
       let data = try? JSONSerialization.data(withJSONObject: [
         "keys": keysInstalled, "mic": AVCaptureDevice.authorizationStatus(for: .audio).rawValue,
         "pid": ProcessInfo.processInfo.processIdentifier,
-        "customMenuIcon": menuIcon != nil && status.button?.image?.isTemplate == true,
+        "customMenuIcon": hasCustomMenuIcon,
       ])
       try? data?.write(to: URL(fileURLWithPath: CommandLine.arguments[2]), options: .atomic)
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { NSApp.terminate(nil) }
@@ -183,6 +160,79 @@ private enum CapturePurpose {
       if !busy { warm() }
     }
   }
+  @discardableResult
+  private func installStatusMenu() -> Bool {
+    status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    let menuIcon = Bundle.main.url(forResource: "MenuBarIcon", withExtension: "svg")
+      .flatMap { NSImage(contentsOf: $0) }
+    menuIcon?.size = NSSize(width: 18, height: 18)
+    menuIcon?.isTemplate = true
+    menuIcon?.accessibilityDescription = "语记"
+    status.button?.image =
+      menuIcon ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: "语记")
+    status.button?.toolTip = "语记 · 本地语音输入"
+    let menu = NSMenu()
+    @discardableResult func item(_ title: String, _ action: Selector) -> NSMenuItem {
+      let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
+      i.target = self
+      menu.addItem(i)
+      return i
+    }
+    let stateItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    stateItem.isHidden = true
+    stateItem.isEnabled = false
+    menu.addItem(stateItem)
+    statusStateItem = stateItem
+    statusVoiceItems = [
+      item("开始听写", #selector(menuDictate)),
+      item("中英互译", #selector(menuTranslate)),
+      item("语音指令", #selector(menuRewrite)),
+    ]
+    menu.addItem(.separator())
+    statusClipboardItem = item("剪贴板历史", #selector(menuClipboard))
+    menu.addItem(.separator())
+    let settingsItem = item("设置…", #selector(showSettings))
+    settingsItem.keyEquivalent = ","
+    statusUpdateItem = item("检查更新…", #selector(checkForUpdates))
+    item("退出语记", #selector(quit))
+    menu.autoenablesItems = false
+    menu.delegate = self
+    keys.bindingsChanged = { [weak self] in self?.refreshStatusMenu() }
+    refreshStatusMenu()
+    status.menu = menu
+    return menuIcon != nil && status.button?.image?.isTemplate == true
+  }
+
+  // Local UX fixture. Do not run app launch hooks, intercept global keys,
+  // record a microphone, or read the user's real clipboard history.
+  func previewSettings(_ pane: SettingsPane) {
+    settingsPreview = true
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("yuji-settings-preview-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let suite = "local.yuji.settings.preview.\(UUID().uuidString)"
+    let previewDefaults = UserDefaults(suiteName: suite) ?? .standard
+    clipboard = ClipboardManager(databaseURL: directory.appendingPathComponent("Clipboard.sqlite"),
+      board: .withUniqueName(), defaults: previewDefaults)
+    installStatusMenu()
+    let menuBar = NSMenu()
+    let appMenu = NSMenu()
+    menuBar.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = appMenu
+    appMenu.addItem(withTitle: "关闭设置预览", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    let qaMenu = NSMenu(title: "预览")
+    menuBar.addItem(withTitle: "预览", action: nil, keyEquivalent: "").submenu = qaMenu
+    let item = qaMenu.addItem(withTitle: "打开语记菜单", action: #selector(openStatusPreview), keyEquivalent: "")
+    item.target = self
+    NSApp.mainMenu = menuBar
+    ui.settings(pane)
+  }
+
+  @objc private func openStatusPreview() {
+    guard settingsPreview, let view = NSApp.keyWindow?.contentView else { return }
+    refreshStatusMenu()
+    status.menu?.popUp(positioning: nil, at: NSPoint(x: view.bounds.midX, y: view.bounds.midY), in: view)
+  }
+
   func menuNeedsUpdate(_ menu: NSMenu) {
     guard menu === status?.menu else { return }
     refreshStatusMenu()
@@ -193,15 +243,50 @@ private enum CapturePurpose {
     let bindings = keys.bindings
     let recording = active != nil
     let canStart = !busy && !updates.relaunching
-    func label(_ title: String, _ shortcut: String?) -> String {
-      shortcut.map { title + "　" + $0 } ?? title
+    let message: String? = if updates.relaunching { "正在重启" }
+      else if recording { "正在录音" }
+      else if modelSettings.operation == .preparing { "正在准备模型" }
+      else if modelSettings.operation == .removing { "正在管理模型存储" }
+      else if working != nil { "正在处理" }
+      else if selectionTask != nil { "正在获取选区" }
+      else { nil }
+    statusStateItem?.title = message ?? ""
+    statusStateItem?.isHidden = message == nil
+    let labels = [
+      recording ? "完成录音" : "开始听写",
+      "中英互译",
+      "语音指令",
+      "剪贴板历史",
+    ]
+    let shortcuts = [
+      recording ? nil : bindings.dictate.menuTitle,
+      bindings.translate.menuTitle,
+      bindings.rewrite?.menuTitle,
+      bindings.clipboard?.menuTitle,
+    ]
+    let font = NSFont.menuFont(ofSize: 0)
+    let attributes: [NSAttributedString.Key: Any] = [.font: font]
+    let labelWidth = labels.map { ($0 as NSString).size(withAttributes: attributes).width }.max() ?? 0
+    let keysWidth = shortcuts.compactMap { $0 }.map {
+      ($0 as NSString).size(withAttributes: attributes).width
+    }.max() ?? 0
+    let style = NSMutableParagraphStyle()
+    style.tabStops = [NSTextTab(textAlignment: .right, location: labelWidth + keysWidth + 34)]
+    let items: [NSMenuItem?] = statusVoiceItems.map(Optional.some) + [statusClipboardItem]
+    for (index, item) in items.enumerated() {
+      guard let item else { continue }
+      item.title = labels[index]
+      if let shortcut = shortcuts[index], !shortcut.isEmpty {
+        item.attributedTitle = NSAttributedString(string: labels[index] + "\t" + shortcut,
+          attributes: [.font: font, .paragraphStyle: style])
+        item.toolTip = labels[index] + "：" + shortcut
+      } else {
+        item.attributedTitle = NSAttributedString(string: labels[index], attributes: attributes)
+        item.toolTip = nil
+      }
     }
-    statusVoiceItems[0].title = recording ? "完成录音" : label("开始听写", bindings.dictate.title)
     statusVoiceItems[0].isEnabled = (recording || canStart) && !updates.relaunching
-    statusVoiceItems[1].title = label("中英互译", bindings.translate.title)
-    statusVoiceItems[2].title = label("语音任务", bindings.rewrite?.title)
     for item in statusVoiceItems.dropFirst() { item.isEnabled = canStart }
-    statusClipboardItem?.title = label("剪贴板历史", bindings.clipboard?.title)
     statusClipboardItem?.isEnabled = !updates.relaunching
     statusUpdateItem?.isEnabled = canStart
   }
@@ -396,6 +481,26 @@ private enum CapturePurpose {
     }
   }
 
+  func startVoicePractice() {
+    if voicePractice == .recording { finish(); return }
+    guard !busy, !updates.relaunching else {
+      voicePractice = .failed("请先结束当前操作")
+      return
+    }
+    guard ModelLibrary.ready else {
+      voicePractice = .failed("请先启用语音和文字模型")
+      ui.settings(.models)
+      return
+    }
+    guard requireMicrophone() else { return }
+    voicePractice = .recording
+    startCapture(.practice, in: nil)
+  }
+
+  func cancelVoicePractice() {
+    if voicePractice == .recording || voicePractice == .processing { cancel() }
+  }
+
   private func requireMicrophone() -> Bool {
     guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
       ui.settings(.permissions)
@@ -423,7 +528,7 @@ private enum CapturePurpose {
     case .voice(let mode, _): overlay.show(.listening(mode))
     case .files:
       overlay.show(.fileListening)
-    case .rewrite:
+    case .rewrite, .practice:
       overlay.show(.listening(.rewrite))
     case .compose:
       overlay.show(.composeListening)
@@ -440,6 +545,7 @@ private enum CapturePurpose {
       DispatchQueue.main.async {
         guard let self, let s, self.active === s else { return }
         self.cancel()
+        if case .practice = s.purpose { self.voicePractice = .failed(error.localizedDescription) }
         self.overlay.showNotice(error.localizedDescription, style: .failure)
       }
     }
@@ -477,6 +583,9 @@ private enum CapturePurpose {
     case .files: overlay.show(.fileCommand)
     case .rewrite: overlay.show(.rewriting)
     case .compose, .voice: overlay.show(.thinking)
+    case .practice:
+      voicePractice = .processing
+      overlay.show(.thinking)
     }
     render(s.id) {
       defer { if self.finishingCapture === s { self.finishingCapture = nil } }
@@ -495,10 +604,17 @@ private enum CapturePurpose {
       self.overlay.bar.reach(.composing)
       let sourceText = raw.text
       switch s.purpose {
+      case .practice:
+        let draft = try await self.writer.rewrite(Self.voicePracticeSample, instruction: sourceText)
+        try Task.checkCancellation()
+        self.working = nil
+        self.voicePractice = .result(draft)
+        self.overlay.hide()
+        self.scheduleIdle()
       case .files(let files):
         guard try await self.writer.isFileOperation(sourceText) else {
           if Writer.needsLanguageModel(sourceText) {
-            throw VoiceError("翻译或改写请先选中文字，再按语音任务快捷键")
+            throw VoiceError("翻译或改写请先选中文字，再按语音指令快捷键")
           }
           throw VoiceError("未执行文件操作，请直接说出处理要求")
         }
@@ -536,6 +652,7 @@ private enum CapturePurpose {
       catch {
         guard working == id else { return }
         working = nil
+        if voicePractice == .processing { voicePractice = .failed(error.localizedDescription) }
         overlay.showNotice(error.localizedDescription, style: .failure)
         scheduleIdle()
       }
@@ -611,8 +728,8 @@ private enum CapturePurpose {
     case .voice(let mode, _):
       voiceMode = mode
       delivery = try await DraftDelivery.deliver(text)
-    case .files:
-      preconditionFailure("File tasks publish a new file")
+    case .files, .practice:
+      preconditionFailure("Only live text capture can paste")
     }
     try Task.checkCancellation()
     let unchanged: Bool
@@ -653,6 +770,7 @@ private enum CapturePurpose {
     selectionTask = nil
     renderTask?.cancel()
     cancelCapture()
+    if voicePractice == .recording || voicePractice == .processing { voicePractice = .idle }
     working = nil
     meter?.invalidate()
     overlay.bar.sampleProvider = nil

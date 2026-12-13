@@ -3,13 +3,15 @@
     "name": "Qwen3-ASR-1.7B-4bit（高精度）",
     "role": "Speech",
     "repository": "mlx-community/Qwen3-ASR-1.7B-4bit",
-    "revision": "78a389c776a5483b2d0d4ea5494e11012e0d6159"
+    "revision": "78a389c776a5483b2d0d4ea5494e11012e0d6159",
+    "downloadBytes": 1610000000
   },
   {
     "name": "Qwen3-ASR-0.6B-4bit（轻量）",
     "role": "Speech",
     "repository": "mlx-community/Qwen3-ASR-0.6B-4bit",
-    "revision": "313d850181767edf09f00a9c289becca70e58cd0"
+    "revision": "313d850181767edf09f00a9c289becca70e58cd0",
+    "downloadBytes": 717500000
   },
   {
     "name": "Qwen3-4B-Instruct-2507-4bit（轻量默认）",
@@ -31,7 +33,7 @@
     "repository": "mlx-community/Qwen3.5-9B-4bit",
     "revision": "8b2b98c00a6b4d291155e4890773ca8f769aee53",
     "category": "general",
-    "summary": "适合较长的文稿、复杂改写和翻译。语记只使用它的文字能力。",
+    "summary": "适合较长的文稿、复杂改写和翻译。",
     "downloadBytes": 5977069382,
     "recommendedMemoryGB": 24,
     "tags": [

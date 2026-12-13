@@ -113,4 +113,4 @@ Word、Excel、PowerPoint、PDF、二维码和文本编码工具随应用安装�
 
 ## 开发与评测
 
-[开发指南](docs/development.md) · [v1.0.13 Benchmark 结果总报告](benchmark/2026-12-03-v1.0.13.md) · [Benchmark 复测与发布流程](benchmark/README.md) · [参数与效果对比](benchmark/COMPARISON.md) · [版本对比页](benchmark/index.html) · [Agent 评测指引](benchmark/AGENT-GUIDE.md)
+[开发指南](docs/development.md) · [Writer 换模验收](docs/writer-model-acceptance.md) · [v1.0.13 Benchmark 结果总报告](benchmark/2026-12-03-v1.0.13.md) · [Benchmark 复测与发布流程](benchmark/README.md) · [参数与效果对比](benchmark/COMPARISON.md) · [版本对比页](benchmark/index.html) · [Agent 评测指引](benchmark/AGENT-GUIDE.md)

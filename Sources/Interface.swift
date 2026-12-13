@@ -59,7 +59,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     let window = NSWindow(
       contentRect: NSRect(origin: .zero, size: size),
       styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-    window.title = "设置"
+    window.title = owner.settingsPreview ? "语记设置预览" : "设置"
     window.isReleasedWhenClosed = false
     let content = NSHostingView(
       rootView: SettingsView(owner: owner, selection: settingsSelection))
@@ -169,7 +169,7 @@ private struct SettingsView: View {
       ModelSettingsView(settings: owner.modelSettings, owner: owner)
         .onAppear { owner.modelSettings.reload() }
     case .shortcuts:
-      ShortcutSettings(keys: owner.keys)
+      ShortcutSettings(keys: owner.keys, owner: owner)
     case .dictionary:
       DictionaryView(store: owner.lexicon)
     case .clipboard:
@@ -254,9 +254,9 @@ struct HelpView: View {
     SettingsPage(.permissions) {
       SettingsForm {
         SettingsGroup("系统权限") {
-          permissionRow("麦克风", allowed: owner.microphoneAllowed, allow: owner.allowMic)
+          permissionRow("麦克风", reason: "录制语音", allowed: owner.microphoneAllowed, allow: owner.allowMic)
           Divider()
-          permissionRow("辅助功能", allowed: owner.accessibilityAllowed, allow: owner.allowAX)
+          permissionRow("辅助功能", reason: "使用全局快捷键和粘贴成稿", allowed: owner.accessibilityAllowed, allow: owner.allowAX)
           if owner.microphoneAllowed && owner.accessibilityAllowed && !owner.permissionsReady {
             Divider()
             HStack {
@@ -277,9 +277,12 @@ struct HelpView: View {
     }
   }
 
-  private func permissionRow(_ title: String, allowed: Bool, allow: @escaping () -> Void) -> some View {
+  private func permissionRow(_ title: String, reason: String, allowed: Bool, allow: @escaping () -> Void) -> some View {
     HStack {
-      Text(title)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title)
+        Text(reason).settingsNote()
+      }
       Spacer()
       if allowed {
         Label("已开启", systemImage: "checkmark").foregroundStyle(.secondary)

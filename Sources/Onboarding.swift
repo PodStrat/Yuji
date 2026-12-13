@@ -248,7 +248,7 @@ struct OnboardingView: View {
         PermissionSetup(owner: owner, usesFn: keys.usesFn)
       }
     case .models:
-      setup(caption: modelsReady ? "听写、翻译和语音任务现在都能离线使用。" : modelDownloadCaption) {
+      setup(caption: modelsReady ? "听写、翻译和语音指令现在都能离线使用。" : modelDownloadCaption) {
         ModelSetup(settings: settings, ready: modelsReady)
       }
     case .done:
@@ -257,7 +257,7 @@ struct OnboardingView: View {
   }
 
   private var taskHint: String {
-    guard let shortcut = keys.bindings.rewrite else { return "请先在「设置 → 快捷键」设置语音任务快捷键。" }
+    guard let shortcut = keys.bindings.rewrite else { return "请先在「设置 → 快捷键」设置语音指令快捷键。" }
     return "按 \(shortcut.title)，用自己的话下指令，说完再按一次。"
   }
 
@@ -275,7 +275,7 @@ struct OnboardingView: View {
       VStack(spacing: 0) {
         overviewRow("waveform", "听写", "说出想写的话，自动整理口误和断句", keys.bindings.dictate)
         overviewRow("character.bubble", "中英互译", "直接把译文写进邮件或消息", keys.bindings.translate)
-        overviewRow("wand.and.stars", "语音任务", "说出要求，起草、改写或处理文件", keys.bindings.rewrite)
+        overviewRow("wand.and.stars", "语音指令", "说出要求，起草、改写或处理文件", keys.bindings.rewrite)
         overviewRow("clipboard", "剪贴板历史", "搜索成稿、文字、图片和文件", keys.bindings.clipboard)
       }
       .padding(.horizontal, 22)
@@ -315,7 +315,7 @@ struct OnboardingView: View {
         ShortcutNote(keys: keys.bindings.dictate.keyTitles, title: "听写")
         ShortcutNote(keys: keys.bindings.translate.keyTitles, title: "翻译")
         if let rewrite = keys.bindings.rewrite {
-          ShortcutNote(keys: rewrite.keyTitles, title: "语音任务")
+          ShortcutNote(keys: rewrite.keyTitles, title: "语音指令")
         }
         if let clipboard = keys.bindings.clipboard {
           ShortcutNote(keys: clipboard.keyTitles, title: "剪贴板历史")
@@ -696,7 +696,7 @@ private struct ModelSetup: View {
     let downloaded = model.map { settings.isInstalled($0) } ?? false
     return VStack(alignment: .leading, spacing: 9) {
       HStack(spacing: 6) {
-        Text(role == .speech ? role.title : "文字整理、翻译与语音任务")
+        Text(role == .speech ? role.title : "文字整理、翻译与语音指令")
           .font(.system(size: 10, weight: .medium))
           .foregroundStyle(OnboardingInk.inkFaint)
         Spacer(minLength: 0)
