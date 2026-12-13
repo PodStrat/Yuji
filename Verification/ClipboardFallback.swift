@@ -48,7 +48,9 @@ let now = { ProcessInfo.processInfo.systemUptime }
     }
     func requireDeliveryReceipt(_ result: DraftDelivery, _ label: String) async throws {
       overlay.finish(result)
-      try require(overlay.bar.accessibilityLabel() == label && overlay.panel.ignoresMouseEvents,
+      try require(
+        overlay.panel.isVisible && overlay.bar.accessibilityLabel() == label
+          && overlay.panel.ignoresMouseEvents,
         "Wrong delivery receipt or mouse events intercepted")
       try await waitForDismissal()
     }
@@ -138,6 +140,21 @@ let now = { ProcessInfo.processInfo.systemUptime }
     overlay.show(.thinking)
     try require(overlay.bar.accessibilityLabel() == "生成中", "Missing composition status")
     overlay.hide()
+
+    overlay.show(.listening(.dictate))
+    overlay.show(.thinking)
+    overlay.bar.reach(.delivering)
+    try await requireDeliveryReceipt(.pasteRequested, "整理完成")
+
+    overlay.show(.listening(.dictate))
+    overlay.hide()
+    overlay.finish(.pasteRequested)
+    try require(
+      overlay.panel.isVisible && overlay.panel.alphaValue == 1
+        && overlay.bar.accessibilityLabel() == "整理完成"
+        && overlay.panel.ignoresMouseEvents,
+      "Interrupted hide failed to show paste completion")
+    try await waitForDismissal()
 
     let cancelled = Task { @MainActor in
       try await DraftDelivery.deliver("cancelled", to: nil, clipboard: board)
@@ -281,11 +298,7 @@ let now = { ProcessInfo.processInfo.systemUptime }
       guard case .pasteRequested = result, case .pasteRequested = second else {
         throw VoiceError("Expected two dispatched pastes")
       }
-      let previousLabel = overlay.bar.accessibilityLabel()
-      overlay.finish(result)
-      try require(overlay.bar.accessibilityLabel() == previousLabel, "Unexpected paste receipt")
-      try await Task.sleep(for: .milliseconds(350))
-      try require(!overlay.panel.isVisible, "Unconfirmed paste did not dismiss silently")
+      try await requireDeliveryReceipt(result, "整理完成")
       try require(received() == text + "下一句", "Drafts not delivered once in order")
       let restored = systemBoard.pasteboardItems ?? []
       try require(restored.count == 2 && restored[0].string(forType: .string) == "原剪贴板"

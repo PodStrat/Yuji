@@ -29,6 +29,20 @@ enum DraftDelivery {
       precondition(voice.panel.isVisible && voice.panel.alphaValue == 1)
       print("PASS immediate notice survives interrupted fade")
       voice.show(.listening(.dictate))
+      voice.show(.thinking)
+      voice.bar.reach(.delivering)
+      voice.finish(.pasteRequested)
+      precondition(
+        voice.panel.isVisible && voice.panel.ignoresMouseEvents
+          && voice.bar.accessibilityLabel() == "整理完成")
+      try! await Task.sleep(for: .milliseconds(200))
+      precondition(voice.panel.isVisible)
+      let pasteDeadline = ContinuousClock.now + .seconds(2)
+      while voice.panel.isVisible && ContinuousClock.now < pasteDeadline {
+        try! await Task.sleep(for: .milliseconds(30))
+      }
+      precondition(!voice.panel.isVisible)
+      voice.show(.listening(.dictate))
       try! await Task.sleep(for: .milliseconds(280))
       if let source = voice.fileHandoff {
         precondition(source.size == NSSize(width: 108, height: 28))

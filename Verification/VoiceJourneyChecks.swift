@@ -37,6 +37,13 @@ enum DraftDelivery {
       checkProgressRing(rate: rate)
       print("PASS at \(rate) Hz: stage stops, centered ring, checkmark, yellow clipboard and warning notice")
     }
+    precondition(VoiceOverlay.feedback(for: .inserted) == .complete(.inserted))
+    precondition(VoiceOverlay.feedback(for: .pasteRequested) == .complete(.inserted))
+    precondition(VoiceOverlay.feedback(for: .copied) == .complete(.clipboard))
+    precondition(VoiceOverlay.feedback(for: .unverifiedRewriteCopied) == .complete(.clipboard))
+    precondition(
+      VoiceOverlay.feedback(for: .unverifiedCompositionPaste)
+        == .notice("未确认写入，可在识别历史查看", style: .warning))
   }
 
   private static func checkProgressRing(rate: Int) {
@@ -116,6 +123,36 @@ enum DraftDelivery {
     bar.configure(.listening(.dictate), animate: false)
     checkSuccess(.inserted) // Insertion confirmed before the first progress frame.
     precondition(ring.strokeColor == accent)
+
+    func checkPasteRequested(waitForCollapse: Bool) {
+      bar.configure(.listening(.dictate), animate: false)
+      bar.configure(.thinking, animate: true)
+      if waitForCollapse {
+        for _ in 0..<(rate / 3) { tick() }
+        bar.reach(.delivering)
+        for _ in 0..<(rate / 3) { tick() }
+        precondition(abs(ring.strokeEnd - VoiceStage.delivering.stop) < 0.001)
+      }
+      guard case .complete(let result) = VoiceOverlay.feedback(for: .pasteRequested) else {
+        fatalError("Expected completion animation for .pasteRequested")
+      }
+      var dismissed = false
+      bar.complete(result) { dismissed = true }
+      precondition(bar.accessibilityLabel() == "整理完成")
+      var sawCheck = false
+      for _ in 0..<rate {
+        tick()
+        if dismissed { break }
+        if check.opacity > 0 {
+          sawCheck = true
+          precondition(capsule.frame.size == CGSize(width: 28, height: 28) && ring.strokeEnd == 1)
+          precondition(centered(check) && clipboard.opacity == 0)
+        }
+      }
+      precondition(sawCheck && dismissed && check.opacity == 1)
+    }
+    checkPasteRequested(waitForCollapse: true)
+    checkPasteRequested(waitForCollapse: false)
 
     for style: VoiceNotice in [.info, .unchanged, .clipboard, .warning, .failure] {
       precondition(style.symbol != nil, "Missing notice symbol for \(style)")

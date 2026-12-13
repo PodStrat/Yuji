@@ -27,7 +27,7 @@ enum VoiceNotice {
   }
 }
 
-// The ring follows confirmed stages. Leave a gap until insertion is verified.
+// The ring follows confirmed stages. Leave a gap until delivery completes.
 enum VoiceStage {
   case recognizing(completed: Int, total: Int)
   case composing
@@ -827,23 +827,34 @@ final class VoiceBar: NSView {
     if !panel.isVisible { panel.orderFrontRegardless() }
   }
 
-  func finish(_ delivery: DraftDelivery) {
+  enum DeliveryFeedback: Equatable {
+    case complete(VoiceBar.Completion)
+    case notice(String, style: VoiceNotice)
+  }
+
+  static func feedback(for delivery: DraftDelivery) -> DeliveryFeedback {
     switch delivery {
-    case .inserted: complete(.inserted)
-    case .pasteRequested: hide()
-    case .unchanged: showNotice("原文未改动", style: .unchanged)
-    case .unverifiedCompositionPaste: showNotice("未确认写入，可在识别历史查看", style: .warning)
-    case .unverifiedRewriteCopied, .copied: complete(.clipboard)
-    case .partiallyPasted: showNotice("长稿未完整写入，可在识别历史查看", style: .warning)
-    case .clipboardChanged: showNotice("剪贴板已更改，可在识别历史查看", style: .warning)
-    case .clipboardBackupUnavailable: showNotice("未能备份剪贴板，结果已保留在历史", style: .warning)
-    case .rewriteRetained: showNotice("未确认写入，长文已保留在历史", style: .warning)
-    case .copyFailed: showNotice("未能复制到剪贴板", style: .failure)
+    case .inserted, .pasteRequested: .complete(.inserted)
+    case .unchanged: .notice("原文未改动", style: .unchanged)
+    case .unverifiedCompositionPaste: .notice("未确认写入，可在识别历史查看", style: .warning)
+    case .unverifiedRewriteCopied, .copied: .complete(.clipboard)
+    case .partiallyPasted: .notice("长稿未完整写入，可在识别历史查看", style: .warning)
+    case .clipboardChanged: .notice("剪贴板已更改，可在识别历史查看", style: .warning)
+    case .clipboardBackupUnavailable: .notice("未能备份剪贴板，结果已保留在历史", style: .warning)
+    case .rewriteRetained: .notice("未确认写入，长文已保留在历史", style: .warning)
+    case .copyFailed: .notice("未能复制到剪贴板", style: .failure)
+    }
+  }
+
+  func finish(_ delivery: DraftDelivery) {
+    switch Self.feedback(for: delivery) {
+    case .complete(let result): complete(result)
+    case .notice(let message, let style): showNotice(message, style: style)
     }
   }
 
   private func complete(_ result: VoiceBar.Completion) {
-    if !panel.isVisible { show(.thinking) }
+    if !panel.isVisible || placement == nil { show(.thinking) }
     generation += 1
     let token = generation
     showingNotice = true
