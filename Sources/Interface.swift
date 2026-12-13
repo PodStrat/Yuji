@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -183,6 +184,60 @@ private struct SettingsView: View {
   }
 }
 
+private struct LoginItemSettings: View {
+  @State private var status = SMAppService.mainApp.status
+  @State private var failure: String?
+
+  var body: some View {
+    SettingsGroup {
+      HStack {
+        Text("登录时自动启动语记")
+        Spacer()
+        Toggle("登录时自动启动语记", isOn: Binding(
+          get: { status == .enabled }, set: setEnabled
+        ))
+        .labelsHidden().toggleStyle(.switch).controlSize(.small)
+      }.settingsRow()
+      if status == .requiresApproval || failure != nil {
+        HStack {
+          Text(status == .requiresApproval ? "请在系统设置的「登录项」中允许语记启动。" : failure ?? "")
+            .settingsNote()
+          Spacer()
+          Button("打开登录项") { SMAppService.openSystemSettingsLoginItems() }
+        }.settingsRow()
+      }
+    }
+    .onAppear { refresh() }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      refresh()
+    }
+  }
+
+  private func refresh() {
+    status = SMAppService.mainApp.status
+    failure = nil
+  }
+
+  private func setEnabled(_ enabled: Bool) {
+    refresh()
+    if enabled && status == .requiresApproval {
+      SMAppService.openSystemSettingsLoginItems()
+      return
+    }
+    guard enabled != (status == .enabled) else { return }
+    do {
+      if enabled {
+        try SMAppService.mainApp.register()
+      } else {
+        try SMAppService.mainApp.unregister()
+      }
+    } catch {
+      failure = "无法更改登录项。\(error.localizedDescription)"
+    }
+    status = SMAppService.mainApp.status
+  }
+}
+
 struct HelpView: View {
   @ObservedObject var owner: VoiceApp
   @ObservedObject var keys: Hotkeys
@@ -205,6 +260,7 @@ struct HelpView: View {
             }.settingsRow()
           }
         }
+        LoginItemSettings()
         ClipboardCaptureSettingsView(
           manager: owner.clipboard,
           keys: keys,
