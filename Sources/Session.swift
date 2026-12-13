@@ -627,7 +627,7 @@ enum VoicePracticeState: Equatable {
           guard let self, self.working == id, !Task.isCancelled else { return }
           self.overlay.show(.rewritingParts(done, total))
         }
-        try await self.deliver(rewrite.text, record: record, capture: s, verifiedRewriteOnly: rewrite.segmented)
+        try await self.deliver(rewrite.text, record: record, capture: s, verifiedRewriteOnly: rewrite.requiresVerifiedTarget)
       case .compose:
         guard let text = try await self.writer.compose(sourceText) else {
           throw VoiceError("请说出写作要求和内容，或先选中文字或文件")

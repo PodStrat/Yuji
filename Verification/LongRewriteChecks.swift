@@ -100,6 +100,85 @@ import Foundation
       && LongRewrite.taskKind("按自己的方式把过渡写得专业一点") == .rolling,
       "Unlisted or per-section edits must proceed rather than stop")
 
+    for request in [
+      "总结全文，但原文不要动，把摘要附在最后",
+      "总结全文但原文不要动把摘要附在最后",
+      "在文末补充一段摘要",
+      "保留原文，附上摘要",
+      "总结全文不用改原文最后加个摘要",
+      "Summarize the document and append it",
+      "Keep the original unchanged. Add a one-sentence summary at the end.",
+    ] {
+      try check(LongRewrite.taskKind(request) == .appendSummary, request)
+    }
+    for request in ["总结全文", "总结全文，不要追加摘要", "总结全文，不要在末尾追加摘要",
+      "每段后面追加摘要", "把摘要放在开头", "写个摘要替换原文",
+      "Summarize this. Do not add a summary at the end."] {
+      try check(LongRewrite.taskKind(request) != .appendSummary, request)
+    }
+
+    try check(LongRewrite.summaryRequest("总结全文，但原文不要动，把摘要附在最后") == "总结全文"
+      && LongRewrite.summaryRequest("总结全文但原文不要动把摘要附在最后") == "总结全文"
+      && LongRewrite.summaryRequest("保留原文，附上摘要") == "保留原文，附上摘要"
+      && LongRewrite.summaryRequest("总结全文，但原文不要动，把摘要附在最后，摘要用英文").hasSuffix("摘要用英文"),
+      "Keep content instructions separate from delivery, including unpunctuated speech")
+
+    let shortSource = "  原文 e\u{301} 👩🏽‍💻\r\n\t结尾  "
+    let suffix = "核验摘要，保留结尾"
+    let note = "摘要首尾保留"
+    for (source, expectedSegmented) in [(shortSource, false), (fixture, true)] {
+      var invocations: [Bool] = []
+      var visited = ""
+      let appended = try await LongRewrite.appendSummary(to: source) { segmented in
+        invocations.append(segmented)
+        if segmented {
+          _ = try await LongRewrite.outline(source) { part in
+            visited += part
+            return note
+          } merge: { _ in note }
+        }
+        return "\n \(suffix) \n"
+      }
+      try check(invocations == [expectedSegmented] && appended.segmented == expectedSegmented,
+        "Short draft uses one pass, long draft uses one whole-document outline")
+      try check(!expectedSegmented || Array(visited.utf8) == Array(source.utf8),
+        "Long append visits the whole original including the last section")
+      try check(appended.text.utf8.starts(with: source.utf8) && appended.requiresVerifiedTarget,
+        "Original bytes and target check must survive appending")
+      try check(appended.text.components(separatedBy: suffix).count == 2 && appended.text.hasSuffix(suffix),
+        "One summary at the very end")
+    }
+    var retryModes: [Bool] = []
+    let recovered = try await LongRewrite.appendSummary(to: "head\r\n\r\n") { segmented in
+      retryModes.append(segmented)
+      if !segmented { throw WriterGenerationError.truncated }
+      return "tail"
+    }
+    try check(retryModes == [false, true] && recovered.text == "head\r\n\r\ntail",
+      "Retry only via outline and respect existing newlines")
+    let wrapped = try await LongRewrite.appendSummary(to: shortSource) { _ in
+      #"{"summary":"真正的摘要","摘要":"不要重复的版本","original":"模型多返回的原文"}"#
+    }
+    try check(wrapped.text == shortSource + "\r\n\r\n真正的摘要", "Unwrap the summary once without leaking JSON")
+    let withPreface = try await LongRewrite.appendSummary(to: shortSource) { _ in
+      "复述的正文\n\n摘要：真正的摘要"
+    }
+    try check(withPreface.text == shortSource + "\r\n\r\n真正的摘要", "Do not append a prefaced second draft")
+    let duplicateTail = try await LongRewrite.appendSummary(to: shortSource) { _ in
+      "真正的摘要\n\n（摘要：重复的内容。）"
+    }
+    try check(duplicateTail.text == shortSource + "\r\n\r\n真正的摘要", "Remove a duplicate parenthetical summary")
+    for invalid in ["\n ", shortSource + "\r\n" + suffix, shortSource, #"{"original":"not a summary"}"#] {
+      do {
+        _ = try await LongRewrite.appendSummary(to: shortSource) { _ in invalid }
+        throw Failure.check("Blank or echoed summary cannot produce a paste")
+      } catch WriterGenerationError.incomplete {}
+    }
+    do {
+      _ = try await LongRewrite.appendSummary(to: fixture) { _ in throw WriterGenerationError.truncated }
+      throw Failure.check("Truncated final summary cannot produce a paste")
+    } catch WriterGenerationError.truncated {}
+
     let rolling = "alpha one.\n\nbeta two.\n\ngamma three."
     var windows: [LongRewrite.Window] = []
     let changed = try await LongRewrite.slide(rolling, maxCharacters: 12, keepStructure: false) {

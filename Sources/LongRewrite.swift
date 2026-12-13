@@ -36,6 +36,9 @@ struct WriterTextStream {
 struct RewriteResult: Sendable {
   let text: String
   var segmented = false
+  var preservesSource = false
+
+  var requiresVerifiedTarget: Bool { segmented || preservesSource }
 }
 
 enum LongRewrite {
@@ -92,12 +95,109 @@ enum LongRewrite {
     return request.range(of: pattern, options: .regularExpression) != nil
   }
 
+  static let singlePassSourceBytes = 24_576
+
+  static func requestsAppendedSummary(_ instruction: String) -> Bool {
+    let request = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Match delivery intent, not just the first verb. A comma is optional in ASR.
+    let summary = #"摘要|总结|概括|提炼(?:一下)?要点|(?i:\bsummar(?:y|ies|i[sz]\w*)\b|\bkey points\b)"#
+    let preserve = #"原文(?:内容)?(?:不要|别|不用|不必|不能)(?:改|动|变|删|替换)|(?:不修改|不改动|不动|不替换|保留|保持|保存)(?:全文|原文|正文|原有内容)|原文(?:保持)?不变|(?i:\b(?:keep|preserve|leave)\b[^.,;]{0,30}\b(?:original|source|text)\b|\b(?:do not|don't|never) (?:replace|change|edit) (?:the )?(?:original|source|text)\b)"#
+    let add = #"附加|附上|附在|附到|放在|放到|加在|加到|加上|加个|加一|添加|补充|插入|追加|接在|写在|(?i:\b(?:append|add|attach|place|put|include|insert)\b)"#
+    let end = #"末尾|结尾|文末|最后|后面|末端|底部|(?i:\b(?:end|bottom|after(?:ward|wards)?)\b)"#
+    func has(_ pattern: String) -> Bool {
+      request.range(of: pattern, options: .regularExpression) != nil
+    }
+    guard has(summary) else { return false }
+    let requestedAddition = has("(?:\(add))[^。；;]{0,24}(?:\(summary)|\(end))|(?:\(summary))[^。；;]{0,24}(?:\(add))")
+    let negatedAddition = has(#"(?:不要|别|无需|不必|不用|禁止|(?i:\b(?:do not|don't|never)\s+))\s*"# + "(?:把|将|再|另|在(?:\(end)))?(?:\(summary))?(?:\(add))")
+    let competingPlacement = has("(?:\(add))[^。；;]{0,24}" + #"(?:文首|开头|前面|顶部|(?i:\b(?:beginning|top|before)\b))"#)
+    let explicitAppend = has("追加[^。；;]{0,14}(?:\(summary))|(?:\(summary))[^。；;]{0,14}追加"
+      + #"|(?i:\bappend\b[^.;]{0,25}\b(?:summary|it)\b)"#)
+    let perSection = has(#"逐(?:段|章|节)|每(?:一)?(?:段|章|节)|(?i:\b(?:each|per) (?:paragraph|section|chapter)\b)"#)
+    return !negatedAddition && !competingPlacement && !perSection
+      && (explicitAppend || (requestedAddition && (has(end) || has(preserve))))
+  }
+
+  static func summaryRequest(_ instruction: String) -> String {
+    // For the common "summarize ..., but leave original unchanged" form, pass
+    // only the summary request to the model, even when ASR drops punctuation.
+    let boundary = #"(?i)[\s，,。;；]*(?:但是?|同时|并且|并|然后)?\s*(?:原文(?:内容)?(?:不要|别|不用|不必|不能)(?:改|动|变|删|替换)|(?:保留|保持|不改动)(?:原文|全文|正文)|\b(?:but\s+|and\s+)?(?:keep|preserve|leave)\s+(?:the\s+)?(?:original|source)\b)"#
+    guard let range = instruction.range(of: boundary, options: .regularExpression) else { return instruction }
+    let request = instruction[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+    // Do not remove the requested task in "keep the original, then summarize".
+    let tail = instruction[range.upperBound...]
+    let placementOnly = #"^[\s，,。]*(?:(?:再|然后|并)?(?:把|将)?(?:这个|上述)?(?:摘要|总结)(?:附在|附到|加在|加到|放在|放到|放至|追加到)(?:文末|最后|末尾|结尾|后面))?[\s。！.!]*$"#
+    return !request.isEmpty && tail.range(of: placementOnly, options: .regularExpression) != nil
+      ? request : instruction
+  }
+
+  static func summaryBody(_ draft: String) throws -> String {
+    let body = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !body.isEmpty else { throw WriterGenerationError.incomplete }
+    // Small models can mirror the input's JSON format even when asked for text.
+    // Accept only known summary fields, and never paste the wrapper or both drafts.
+    if body.hasPrefix("{") || body.hasPrefix("[") {
+      guard let fields = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: String],
+        let summary = ["summary", "摘要", "总结"].compactMap({
+          fields[$0]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }).first(where: { !$0.isEmpty }) else { throw WriterGenerationError.incomplete }
+      return summary
+    }
+    // A preface or source paraphrase followed by a labeled summary is not
+    // a second draft to append. Match only an explicit paragraph label.
+    let label = #"(?i)(?:\A|\R[ \t]*\R)[ \t]*(?:摘要|总结|summary)[：:][ \t]*"#
+    if let regex = try? NSRegularExpression(pattern: label),
+      let match = regex.matches(in: body, range: NSRange(body.startIndex..., in: body)).last,
+      let boundary = Range(match.range, in: body) {
+      let summary = body[boundary.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !summary.isEmpty else { throw WriterGenerationError.incomplete }
+      return summary
+    }
+    let duplicateTail = #"(?is)\R[ \t]*\R[ \t]*[（(][ \t]*(?:摘要|总结|summary)[：:].+[）)]\s*\z"#
+    if let tail = body.range(of: duplicateTail, options: .regularExpression) {
+      let summary = body[..<tail.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+      if !summary.isEmpty { return summary }
+    }
+    return body
+  }
+
+  static func appendSummary(
+    to source: String,
+    generate: (Bool) async throws -> String
+  ) async throws -> RewriteResult {
+    var segmented = source.utf8.count > singlePassSourceBytes
+    let draft: String
+    if segmented {
+      draft = try await generate(true)
+    } else {
+      do {
+        draft = try await generate(false)
+      } catch let error as WriterGenerationError where error == .promptTooLarge || error == .truncated {
+        segmented = true
+        draft = try await generate(true)
+      }
+    }
+    try Task.checkCancellation()
+    let summary = try summaryBody(draft)
+    let originalBody = source.trimmingCharacters(in: .whitespacesAndNewlines)
+    let echoesOriginalAsParagraph = !originalBody.isEmpty && summary.hasPrefix(originalBody)
+      && summary.dropFirst(originalBody.count).prefix(while: \.isWhitespace).contains(where: \.isNewline)
+    guard !summary.isEmpty, summary != originalBody, !echoesOriginalAsParagraph,
+      originalBody.count < 12 || !summary.contains(originalBody)
+    else { throw WriterGenerationError.incomplete }
+    let newline = source.contains("\r\n") ? "\r\n" : "\n"
+    let trailingBreaks = source.reversed().prefix(while: \.isWhitespace).filter(\.isNewline).count
+    return RewriteResult(text: source + String(repeating: newline, count: max(0, 2 - trailingBreaks)) + summary,
+      segmented: segmented, preservesSource: true)
+  }
+
   enum TaskKind: Equatable {
-    case local, rolling, rollingSections, summary, title, reorder
+    case local, rolling, rollingSections, summary, appendSummary, title, reorder
     case deleteParagraph(Int), lastParagraphFirst, replaceLiteral(String, String)
   }
 
   static func taskKind(_ instruction: String, title: Bool = false) -> TaskKind {
+    if requestsAppendedSummary(instruction) { return .appendSummary }
     if title { return .title }
     if canSplit(instruction) { return .local }
     let request = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
