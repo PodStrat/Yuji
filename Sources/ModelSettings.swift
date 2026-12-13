@@ -8,7 +8,10 @@ import SwiftUI
   }
   @Published private var operationMessage = ""
   @Published private var catalogError: String?
-  var message: String { catalogError ?? operationMessage }
+  var message: String {
+    [operationMessage.isEmpty ? nil : operationMessage, catalogError].compactMap { $0 }
+      .joined(separator: "\n")
+  }
   @Published private(set) var progress: Double?
   enum Operation { case preparing, removing }
   @Published private(set) var operation: Operation?
@@ -29,7 +32,8 @@ import SwiftUI
     guard !running else { return }
     do {
       defaultModels = try ModelLibrary.defaults()
-      allEntries = try ModelLibrary.entries()
+      let catalog = ModelLibrary.settingsCatalog(builtIn: defaultModels)
+      allEntries = catalog.entries
       refreshInstallations()
       for role in ModelRole.allCases {
         let group = entries.filter { $0.role == role }
@@ -42,8 +46,9 @@ import SwiftUI
         choices[role] =
           ids.compactMap { $0 }.first { id in group.contains { $0.id == id } } ?? group.first?.id
       }
-      catalogError = nil
+      catalogError = catalog.warning
     } catch {
+      defaultModels = []
       allEntries = []
       refreshInstallations()
       catalogError = "无法读取模型清单。\n" + error.localizedDescription

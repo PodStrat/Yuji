@@ -538,6 +538,17 @@ enum PipelineCheck {
     try check(!profile24.shouldEagerWarmWriter(modelBytes: 17_200_000_000), "17.2 GB Writer should lazy-load on 24 GB")
     try check(profile64.cacheLimitBytes >= 256 * 1024 * 1024, "64 GB profile should expand MLX cache limit")
 
+    try checkResilientCatalog(builtIn: catalog, custom: custom)
+    try await checkClipboardSnapshot()
+    try check(LoginItemAction.resolve(enabled: false, status: .requiresApproval) == .unregister,
+      "Pending approval must be cancellable")
+    try check(LoginItemAction.resolve(enabled: true, status: .requiresApproval) == .requestApproval,
+      "Pending approval must not register again")
+    try check(LoginItemAction.resolve(enabled: false, status: .enabled) == .unregister,
+      "Turning off an approved login item must unregister it")
+    try check(LoginItemAction.resolve(enabled: true, status: .notRegistered) == .register,
+      "Turning on a new login item must register it")
+
     try checkModelDeletionAndCleanup(large: m17b, small: m06b, writer: m4b)
 
     let result = [
@@ -548,6 +559,95 @@ enum PipelineCheck {
     ] as [String: Any]
     let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
     FileHandle.standardOutput.write(data + Data([10]))
+  }
+
+  private static func checkResilientCatalog(builtIn: [LibraryModel], custom: LibraryModel) throws {
+    let file = FileManager.default.temporaryDirectory
+      .appendingPathComponent("yuji-damaged-catalog-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    let valid = try JSONSerialization.jsonObject(with: JSONEncoder().encode(custom))
+    let raw = try JSONSerialization.data(withJSONObject: [
+      ["role": "Writer", "name": "bad legacy entry", "folder": "relative"],
+      "unreadable entry", valid, valid,
+    ])
+    try raw.write(to: file)
+    let recovered = ModelLibrary.settingsCatalog(builtIn: builtIn, file: file)
+    try check(recovered.warning != nil && recovered.entries == [custom] + builtIn,
+      "A damaged row must not hide valid custom models or bundled presets")
+    let after = try Data(contentsOf: file)
+    try check(raw == after, "Recovery must not write over the original catalog")
+    let broken = Data("{".utf8)
+    try broken.write(to: file)
+    let fallback = ModelLibrary.settingsCatalog(builtIn: builtIn, file: file)
+    try check(fallback.entries == builtIn && fallback.warning != nil,
+      "An unreadable catalog must still display built-ins")
+    let afterBroken = try Data(contentsOf: file)
+    try check(afterBroken == broken, "Unreadable catalog must not be overwritten")
+    try FileManager.default.removeItem(at: file)
+    let fresh = ModelLibrary.settingsCatalog(builtIn: builtIn, file: file)
+    try check(fresh.entries == builtIn && fresh.warning == nil,
+      "A new installation must show all presets without warnings")
+  }
+
+  @MainActor private static func checkClipboardSnapshot() async throws {
+    try check(ClipboardSnapshot(items: nil) == nil, "Failed backup must not count as an empty board")
+    try check(ClipboardSnapshot(items: []) != nil, "A genuinely empty board must still be writable")
+    let incomplete = NSPasteboardItem()
+    incomplete.setString("test", forType: .string)
+    let missingType = NSPasteboard.PasteboardType("org.yuji.test-unreadable")
+    let provider = EmptyClipboardProvider()
+    incomplete.setDataProvider(provider, forTypes: [missingType])
+    try check(incomplete.types.contains(missingType), "Test must advertise a missing flavor")
+    try check(ClipboardSnapshot(items: [incomplete]) == nil, "One unreadable flavor must reject all of the snapshot")
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    try check(board.writeObjects([incomplete]), "Named test clipboard must accept a promised flavor")
+    let before = board.changeCount
+    let protected = try await DraftDelivery.deliver("must not replace", to: nil, clipboard: board)
+    if case .clipboardBackupUnavailable = protected {} else {
+      throw VoiceError("Draft delivery must not overwrite an incompletely backed-up clipboard")
+    }
+    try check(board.changeCount == before && board.string(forType: .string) == "test",
+      "Refusing an incomplete backup must leave the clipboard intact")
+    // A finished long rewrite must not paste or replace even a valid clipboard
+    // when we cannot prove that the original editor/selection is still active.
+    board.clearContents()
+    board.setString("leave this copy intact", forType: .string)
+    let intactVersion = board.changeCount
+    let lostSelection = RewriteSelection(text: "old selected text", target: nil)
+    let retained = try await DraftDelivery.deliver("complete long result", replacing: lostSelection,
+      verifiedTargetOnly: true, clipboard: board)
+    if case .rewriteRetained = retained {} else {
+      throw VoiceError("Long rewrite must retain its result when the editor cannot be verified")
+    }
+    try check(board.changeCount == intactVersion && board.string(forType: .string) == "leave this copy intact",
+      "A completed long result must not overwrite the clipboard when its destination is lost")
+    let item = NSPasteboardItem()
+    let rich = NSPasteboard.PasteboardType("org.yuji.test-rich")
+    let bytes = Data([0, 255, 1])
+    item.setString("old", forType: .string)
+    item.setData(bytes, forType: rich)
+    board.clearContents()
+    try check(board.writeObjects([item]), "Named test clipboard must accept two flavors")
+    guard let snapshot = ClipboardSnapshot(board: board) else {
+      throw VoiceError("Test clipboard could not be backed up")
+    }
+    board.clearContents()
+    board.setString("temporary", forType: .string)
+    try check(snapshot.restore(to: board), "Expected a complete snapshot to restore")
+    try check(board.string(forType: .string) == "old" && board.data(forType: rich) == bytes,
+      "Restore must preserve the original text and binary flavor")
+    board.clearContents()
+    let delivery = try await DraftDelivery.deliver("draft", to: nil, clipboard: board)
+    if case .copied = delivery {} else { throw VoiceError("A genuinely empty clipboard must accept a draft") }
+    try check(board.string(forType: .string) == "draft", "Expected the draft on the named test clipboard")
+  }
+
+  private final class EmptyClipboardProvider: NSObject, NSPasteboardItemDataProvider {
+    func pasteboard(
+      _ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType
+    ) {}
   }
 
   private static func checkModelDeletionAndCleanup(

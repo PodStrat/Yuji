@@ -506,8 +506,12 @@ private enum CapturePurpose {
         self.runFiles(files, instruction: sourceText, id: s.id)
       case .rewrite(let selection):
         let record = self.lexicon.record(raw: sourceText, mode: .rewrite, app: s.app)
-        let text = try await self.writer.rewrite(selection.text, instruction: sourceText)
-        try await self.deliver(text, record: record, capture: s)
+        let id = s.id
+        let rewrite = try await self.writer.rewriteResult(selection.text, instruction: sourceText) { [weak self] done, total in
+          guard let self, self.working == id, !Task.isCancelled else { return }
+          self.overlay.show(.rewritingParts(done, total))
+        }
+        try await self.deliver(rewrite.text, record: record, capture: s, verifiedRewriteOnly: rewrite.segmented)
       case .compose:
         guard let text = try await self.writer.compose(sourceText) else {
           throw VoiceError("请说出写作要求和内容，或先选中文字或文件")
@@ -591,7 +595,7 @@ private enum CapturePurpose {
     }
   }
 
-  private func deliver(_ text: String, record: Int64?, capture: Capture) async throws {
+  private func deliver(_ text: String, record: Int64?, capture: Capture, verifiedRewriteOnly: Bool = false) async throws {
     try Task.checkCancellation()
     if let record { lexicon.saveDraft(text, id: record) }
     overlay.bar.reach(.delivering)
@@ -603,7 +607,7 @@ private enum CapturePurpose {
       delivery = try await DraftDelivery.deliverComposition(text, to: caret, clipboardVersion: version)
     case .rewrite(let selection):
       voiceMode = .rewrite
-      delivery = try await DraftDelivery.deliver(text, replacing: selection)
+      delivery = try await DraftDelivery.deliver(text, replacing: selection, verifiedTargetOnly: verifiedRewriteOnly)
     case .voice(let mode, _):
       voiceMode = mode
       delivery = try await DraftDelivery.deliver(text)

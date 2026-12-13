@@ -80,46 +80,59 @@ private func rect(_ e: AXUIElement) -> CGRect? {
   }
 }
 
+@MainActor struct ClipboardSnapshot {
+  private let items: [NSPasteboardItem]
+
+  init?(board: NSPasteboard) { self.init(items: board.pasteboardItems) }
+
+  init?(items originals: [NSPasteboardItem]?) {
+    // nil is a read failure; [] is a genuinely empty pasteboard.
+    guard let originals else { return nil }
+    var copies: [NSPasteboardItem] = []
+    for original in originals {
+      let copy = NSPasteboardItem()
+      let types = original.types
+      guard !types.isEmpty else { return nil }
+      for type in types {
+        guard let data = original.data(forType: type), copy.setData(data, forType: type)
+        else { return nil }
+      }
+      copies.append(copy)
+    }
+    items = copies
+  }
+
+  @discardableResult
+  func restore(to board: NSPasteboard) -> Bool {
+    board.clearContents()
+    return items.isEmpty || board.writeObjects(items)
+  }
+}
+
 @MainActor private struct PasteLease {
-  typealias Backup = [[(NSPasteboard.PasteboardType, Data)]]
-  private let saved: Backup
+  private let saved: ClipboardSnapshot
   let version: Int
-  init?(_ text: String, replacingVersion: Int, restored: inout Bool) {
+
+  init?(_ text: String, replacingVersion: Int, saved: ClipboardSnapshot, restored: inout Bool) {
     let board = NSPasteboard.general
-    saved = Self.backup(board)
     guard board.changeCount == replacingVersion else { return nil }
+    self.saved = saved
     board.clearContents()
     guard board.setString(text, forType: .string) else {
-      Self.restore(saved, to: board)
+      restored = saved.restore(to: board)
       ClipboardTransaction.ignore(board.changeCount)
-      restored = true
       return nil
     }
     version = board.changeCount
     ClipboardTransaction.ignore(version)
   }
+
   func restore() {
     let board = NSPasteboard.general
     if board.changeCount == version {
-      Self.restore(saved, to: board)
+      saved.restore(to: board)
       ClipboardTransaction.ignore(board.changeCount)
     }
-  }
-
-  static func backup(_ board: NSPasteboard) -> Backup {
-    (board.pasteboardItems ?? []).map { item in
-      item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
-    }
-  }
-
-  static func restore(_ saved: Backup, to board: NSPasteboard) {
-    board.clearContents()
-    let items = saved.map { entries in
-      let item = NSPasteboardItem()
-      for (t, d) in entries { item.setData(d, forType: t) }
-      return item
-    }
-    if !items.isEmpty { board.writeObjects(items) }
   }
 }
 
@@ -246,6 +259,8 @@ enum DraftDelivery {
   case copied
   case copyFailed
   case clipboardChanged
+  case clipboardBackupUnavailable
+  case rewriteRetained
 
   @MainActor static func deliver(
     _ text: String, clipboard: NSPasteboard = .general
@@ -269,12 +284,12 @@ enum DraftDelivery {
   }
 
   @MainActor static func deliver(
-    _ text: String, replacing selection: RewriteSelection
+    _ text: String, replacing selection: RewriteSelection, verifiedTargetOnly: Bool = false, clipboard: NSPasteboard = .general
   ) async throws -> Self {
     await ClipboardQueue.enter()
     defer { ClipboardQueue.leave() }
     return try await deliverWhileHoldingClipboard(
-      text, to: selection.target, replacing: selection, clipboard: .general)
+      text, to: selection.target, replacing: selection, clipboard: clipboard, verifiedTargetOnly: verifiedTargetOnly)
   }
 
   @MainActor static func deliverComposition(
@@ -288,27 +303,36 @@ enum DraftDelivery {
 
   @MainActor private static func deliverWhileHoldingClipboard(
     _ text: String, to target: EditTarget?, replacing selection: RewriteSelection? = nil,
-    clipboard: NSPasteboard, compositionVersion: Int? = nil
+    clipboard: NSPasteboard, compositionVersion: Int? = nil, verifiedTargetOnly: Bool = false
   ) async throws -> Self {
     try Task.checkCancellation()
     if let selection, text == selection.text { return .unchanged }
+    if verifiedTargetOnly, target?.selectionIsCurrent() != true { return .rewriteRetained }
     if let target {
-      switch await target.paste(text, replacing: selection, compositionVersion: compositionVersion) {
+      switch await target.paste(text, replacing: selection, compositionVersion: compositionVersion,
+        verifiedTargetOnly: verifiedTargetOnly) {
       case .verified: return .inserted(target)
-      case .posted: return compositionVersion == nil ? .pasteRequested : .unverifiedCompositionPaste
+      case .posted: return verifiedTargetOnly ? .rewriteRetained :
+        (compositionVersion == nil ? .pasteRequested : .unverifiedCompositionPaste)
       case .unverifiedRewriteCopied: return .unverifiedRewriteCopied
       case .partiallyPosted: return .partiallyPasted
       case .copied: return .copied
       case .clipboardChanged: return .clipboardChanged
+      case .clipboardBackupUnavailable: return .clipboardBackupUnavailable
       case .notPosted, .rejected: break
       }
     }
     try Task.checkCancellation()
+    if verifiedTargetOnly { return .rewriteRetained }
+    let before = clipboard.changeCount
     if let expectedVersion = selection?.clipboardVersion ?? compositionVersion,
-      clipboard.changeCount != expectedVersion { return .clipboardChanged }
+      before != expectedVersion { return .clipboardChanged }
+    guard let saved = ClipboardSnapshot(board: clipboard) else { return .clipboardBackupUnavailable }
+    guard clipboard.changeCount == before else { return .clipboardChanged }
     clipboard.clearContents()
     let copied = clipboard.setString(text, forType: .string)
-    if copied && clipboard === NSPasteboard.general {
+    if !copied { saved.restore(to: clipboard) }
+    if clipboard === NSPasteboard.general {
       ClipboardTransaction.ignore(clipboard.changeCount)
     }
     return copied ? .copied : .copyFailed
@@ -357,8 +381,7 @@ struct EditTarget {
     ClipboardTransaction.beginSuppression()
     defer { ClipboardTransaction.endSuppression(board: board) }
     let version = board.changeCount
-    let saved = PasteLease.backup(board)
-    guard board.changeCount == version else { return nil }
+    guard let saved = ClipboardSnapshot(board: board), board.changeCount == version else { return nil }
     try Task.checkCancellation()
     // Once Copy is dispatched, finish the clipboard transaction even if the session is cancelled.
     let text = await Task { @MainActor () -> String? in
@@ -372,7 +395,7 @@ struct EditTarget {
           let finderItem = app.bundleIdentifier == "com.apple.finder" && board.types?.contains(.fileURL) == true
           let text = finderItem ? nil : board.string(forType: .string)
           guard board.changeCount == copiedVersion else { return nil }
-          PasteLease.restore(saved, to: board)
+          saved.restore(to: board)
           return text
         }
         try? await Task.sleep(for: .milliseconds(15))
@@ -505,11 +528,12 @@ struct EditTarget {
 
   fileprivate enum PasteResult {
     case notPosted, rejected, posted, partiallyPosted, verified(EditTarget)
-    case copied, unverifiedRewriteCopied, clipboardChanged
+    case copied, unverifiedRewriteCopied, clipboardChanged, clipboardBackupUnavailable
   }
 
   @MainActor fileprivate func paste(
-    _ text: String, replacing selection: RewriteSelection?, compositionVersion: Int? = nil
+    _ text: String, replacing selection: RewriteSelection?, compositionVersion: Int? = nil,
+    verifiedTargetOnly: Bool = false
   ) async -> PasteResult {
     if let compositionVersion {
       guard isEditable, range?.length == 0 else { return .notPosted }
@@ -525,7 +549,8 @@ struct EditTarget {
     if isCodexComposer, text.utf16.count > 2000 {
       return await insertCodexParagraphs(text)
     }
-    return await insertOnce(text, clipboardVersion: selection?.clipboardVersion)
+    return await insertOnce(text, clipboardVersion: selection?.clipboardVersion,
+      retainUnverifiedRewrite: !verifiedTargetOnly)
   }
 
   @MainActor private func insertCodexParagraphs(_ text: String) async -> PasteResult {
@@ -556,7 +581,9 @@ struct EditTarget {
       let result = await target.insertOnce(part, nextCaret: nextCaret)
       switch result {
       case .verified(let written): target = written
-      case .notPosted where start != text.startIndex, .posted where end != text.endIndex:
+      case .notPosted where start != text.startIndex,
+        .clipboardBackupUnavailable where start != text.startIndex,
+        .posted where end != text.endIndex:
         return .partiallyPosted
       default: return result
       }
@@ -567,7 +594,7 @@ struct EditTarget {
 
   @MainActor private func insertOnce(
     _ text: String, nextCaret: NSRange? = nil, clipboardVersion: Int? = nil,
-    confirmedFailureOnly: Bool = false
+    confirmedFailureOnly: Bool = false, retainUnverifiedRewrite: Bool = true
   ) async -> PasteResult {
     guard !Task.isCancelled, let live = Self.capture(), sameDestination(live),
       live.range == range, (range == nil || live.initial == initial) else { return .notPosted }
@@ -579,8 +606,9 @@ struct EditTarget {
     let board = NSPasteboard.general
     let before = board.changeCount
     if let clipboardVersion, before != clipboardVersion { return .clipboardChanged }
+    guard let saved = ClipboardSnapshot(board: board) else { return .clipboardBackupUnavailable }
     var restored = false
-    guard let lease = PasteLease(text, replacingVersion: before, restored: &restored) else {
+    guard let lease = PasteLease(text, replacingVersion: before, saved: saved, restored: &restored) else {
       return restored || board.changeCount == before ? .notPosted : .clipboardChanged
     }
     var keepDraft = false
@@ -591,7 +619,7 @@ struct EditTarget {
     guard !Task.isCancelled, let focused, sameDestination(focused), focused.range == range,
       (range == nil || focused.initial == initial), sendEditorShortcut("v", to: pid)
     else {
-      guard clipboardVersion != nil, !Task.isCancelled else { return .notPosted }
+      guard retainUnverifiedRewrite, clipboardVersion != nil, !Task.isCancelled else { return .notPosted }
       // The rewrite already holds the clipboard, so keep it as the fallback.
       keepDraft = true
       return .copied
@@ -614,6 +642,7 @@ struct EditTarget {
     }
     // Preserve the ordinary rewrite fallback separately from composition.
     if !confirmedFailureOnly, clipboardVersion != nil, case .posted = result, !Task.isCancelled {
+      guard retainUnverifiedRewrite else { return .posted }
       guard board.changeCount == lease.version else { return .clipboardChanged }
       keepDraft = true
       return .unverifiedRewriteCopied

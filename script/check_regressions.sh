@@ -16,6 +16,7 @@ check legacy-dictation-fidelity Sources/Language.swift Verification/LegacyDictat
 check number-format Sources/ArabicNumerals.swift Verification/ArabicNumeralsChecks.swift
 check dictation-router -O script/dictation-router/DictationRouter.swift Verification/DictationRouterChecks.swift
 check voice-journey Sources/{Shortcut,BottomPanel,Overlay}.swift Verification/VoiceJourneyChecks.swift
+check long-rewrite Sources/LongRewrite.swift Verification/LongRewriteChecks.swift
 check file-history Sources/{Personalization,Language,Shortcut}.swift Verification/FileTaskHistoryChecks.swift
 check task-file Sources/TaskFile.swift Verification/TaskFileChecks.swift
 check model-download Sources/{ModelDownload,NetworkRecovery}.swift Verification/ModelDownloadChecks.swift

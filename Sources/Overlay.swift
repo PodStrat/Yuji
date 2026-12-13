@@ -5,6 +5,7 @@ enum BarPhase {
   case listening(VoiceMode), composeListening
   case thinking
   case rewriting
+  case rewritingParts(Int, Int)
   case fileListening, fileCommand
   case notice(String, style: VoiceNotice = .info)
 }
@@ -122,6 +123,10 @@ private struct BarContent: Equatable {
       kind = .progress
       mode = .rewrite
       title = "改写中"
+    case .rewritingParts(let done, let total):
+      kind = .progress
+      mode = .rewrite
+      title = "改写中 \(done)/\(total)"
     case .fileListening:
       kind = .listening
       mode = .rewrite
@@ -831,6 +836,8 @@ final class VoiceBar: NSView {
     case .unverifiedRewriteCopied, .copied: complete(.clipboard)
     case .partiallyPasted: showNotice("长稿未完整写入，可在识别历史查看", style: .warning)
     case .clipboardChanged: showNotice("剪贴板已更改，可在识别历史查看", style: .warning)
+    case .clipboardBackupUnavailable: showNotice("未能备份剪贴板，结果已保留在历史", style: .warning)
+    case .rewriteRetained: showNotice("未确认写入，长文已保留在历史", style: .warning)
     case .copyFailed: showNotice("未能复制到剪贴板", style: .failure)
     }
   }

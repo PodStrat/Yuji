@@ -18,6 +18,7 @@
 		1CB29BE2149B4DA5BE9C4E1A /* YujiModels.json in Resources */ = {isa = PBXBuildFile; fileRef = 0DAE73B163C08380EF1443C2 /* YujiModels.json */; };
 		1D785EBC1C9EF9C1D8E7E562 /* ModelInventory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76D1D4DEF6FF930CD25C3363 /* ModelInventory.swift */; };
 		1E48377BD9BEF5ECFA68B0C2 /* FileResultAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 400956DF057BC862C18EC02D /* FileResultAudit.swift */; };
+		2223ED10FD2ADF57BE921FA5 /* LongRewrite.swift in Sources */ = {isa = PBXBuildFile; fileRef = E161017BB61F6D793B5A2E97 /* LongRewrite.swift */; };
 		2267A509B7BD9052BE5FFFF0 /* FileAutomation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84D2B34ACAFB8CEC85ABC93E /* FileAutomation.swift */; };
 		23B83F681F0353E5E802D846 /* Interface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00FDD5B5E05A590349E9E936 /* Interface.swift */; };
 		287CC0D85ED4B7F0BD0695F5 /* BottomPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6E404837A361CECB80FA7B9 /* BottomPanel.swift */; };
@@ -109,6 +110,7 @@
 		C4D159A595BEA0FC7CCAA4D5 /* Qwen3ASRConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Qwen3ASRConfig.swift; sourceTree = "<group>"; };
 		C95E80CB217E2D7272C4236A /* Engine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Engine.swift; sourceTree = "<group>"; };
 		D0683F30B251737A97A5983C /* LocalTokenizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalTokenizer.swift; sourceTree = "<group>"; };
+		E161017BB61F6D793B5A2E97 /* LongRewrite.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LongRewrite.swift; sourceTree = "<group>"; };
 		E6E404837A361CECB80FA7B9 /* BottomPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BottomPanel.swift; sourceTree = "<group>"; };
 		E76CCFDA19AEC8951D554B96 /* Session.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Session.swift; sourceTree = "<group>"; };
 		EDCB98460DFD412EA6A6BA36 /* FileTaskPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileTaskPanel.swift; sourceTree = "<group>"; };
@@ -183,6 +185,7 @@
 				00FDD5B5E05A590349E9E936 /* Interface.swift */,
 				024EA02D0C8212E19258A91B /* Language.swift */,
 				D0683F30B251737A97A5983C /* LocalTokenizer.swift */,
+				E161017BB61F6D793B5A2E97 /* LongRewrite.swift */,
 				C25746B5584146C3EE799257 /* main.swift */,
 				4147A5F07290BDA49B7CE8AA /* MLXRuntime.swift */,
 				6C45DFF5C47BD2668B4E6724 /* ModelDownload.swift */,
@@ -343,6 +346,7 @@
 				23B83F681F0353E5E802D846 /* Interface.swift in Sources */,
 				8989333002C001EBC045B7C5 /* Language.swift in Sources */,
 				B3DDBBBECA03EAC952F2D5C8 /* LocalTokenizer.swift in Sources */,
+				2223ED10FD2ADF57BE921FA5 /* LongRewrite.swift in Sources */,
 				2D80BF2E105E4F3A781F04A1 /* MLXRuntime.swift in Sources */,
 				17FFB1D67EB109165BD0C2C7 /* ModelDownload.swift in Sources */,
 				1D785EBC1C9EF9C1D8E7E562 /* ModelInventory.swift in Sources */,

@@ -399,6 +399,57 @@ enum ModelLibrary {
     return (result, changed)
   }
 
+  private struct RecoverableCatalog: Decodable {
+    let entries: [LibraryModel]
+    let skipped: Int
+
+    init(from decoder: Decoder) throws {
+      var list = try decoder.unkeyedContainer()
+      var valid: [LibraryModel] = []
+      var seen = Set<String>()
+      var rejected = 0
+      while !list.isAtEnd {
+        // Advance independently of decoding an individual model.
+        let item = try list.superDecoder()
+        if let entry = try? LibraryModel(from: item), (try? entry.validate()) != nil,
+          seen.insert(entry.id).inserted
+        {
+          valid.append(entry)
+        } else {
+          rejected += 1
+        }
+      }
+      entries = valid
+      skipped = rejected
+    }
+  }
+
+  static func settingsCatalog(
+    builtIn: [LibraryModel], file: URL = catalog
+  ) -> (entries: [LibraryModel], warning: String?) {
+    do {
+      let raw = try JSONDecoder().decode(RecoverableCatalog.self, from: Data(contentsOf: file))
+      let merged = mergeCatalog(existing: raw.entries, builtIn: builtIn)
+      if raw.skipped != 0 {
+        // Do not replace the user's original catalog with a filtered projection.
+        return (merged.entries, "已忽略 \(raw.skipped) 条无法读取或重复的模型记录，原始清单未修改。")
+      }
+      if merged.changed {
+        do { try writeCatalog(merged.entries, to: file) }
+        catch { return (merged.entries, "无法保存更新后的模型清单，仍可选择内置预设。") }
+      }
+      return (merged.entries, nil)
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+      do {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try writeCatalog(builtIn, to: file)
+        return (builtIn, nil)
+      } catch { return (builtIn, "无法保存模型清单，仍可选择内置预设。") }
+    } catch {
+      return (builtIn, "无法读取本地模型清单，已显示内置预设，原始清单未修改。")
+    }
+  }
+
   private static func writeCatalog(_ entries: [LibraryModel], to file: URL = catalog) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -411,6 +462,8 @@ enum ModelLibrary {
       try FileManager.default.copyItem(at: resource("ModelCatalog"), to: catalog)
     }
     var entries = try JSONDecoder().decode([LibraryModel].self, from: Data(contentsOf: catalog))
+    for entry in entries { try entry.validate() }
+    guard Set(entries.map(\.id)).count == entries.count else { throw VoiceError("清单里有重复的模型来源。") }
     if let builtIn = try? defaults() {
       let merged = mergeCatalog(existing: entries, builtIn: builtIn)
       if merged.changed {
@@ -418,8 +471,6 @@ enum ModelLibrary {
         try writeCatalog(entries)
       }
     }
-    for entry in entries { try entry.validate() }
-    guard Set(entries.map(\.id)).count == entries.count else { throw VoiceError("清单里有重复的模型来源。") }
     return entries
   }
   static func add(_ entry: LibraryModel) throws {

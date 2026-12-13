@@ -180,6 +180,16 @@ private struct SettingsView: View {
   }
 }
 
+enum LoginItemAction: Equatable {
+  case register, unregister, requestApproval, none
+
+  static func resolve(enabled: Bool, status: SMAppService.Status) -> Self {
+    if status == .requiresApproval { return enabled ? .requestApproval : .unregister }
+    if enabled { return status == .enabled ? .none : .register }
+    return status == .enabled ? .unregister : .none
+  }
+}
+
 private struct LoginItemSettings: View {
   @State private var status = SMAppService.mainApp.status
   @State private var failure: String?
@@ -194,13 +204,17 @@ private struct LoginItemSettings: View {
         ))
         .labelsHidden().toggleStyle(.switch).controlSize(.small)
       }.settingsRow()
-      if status == .requiresApproval || failure != nil {
+      if status == .requiresApproval {
         HStack {
-          Text(status == .requiresApproval ? "请在系统设置的「登录项」中允许语记启动。" : failure ?? "")
+          Text("待批准：请在系统设置的「登录项」中允许语记启动。")
             .settingsNote()
           Spacer()
           Button("打开登录项") { SMAppService.openSystemSettingsLoginItems() }
+          Button("取消注册") { setEnabled(false) }
         }.settingsRow()
+      }
+      if let failure {
+        Text(failure).settingsNote().settingsRow()
       }
     }
     .onAppear { refresh() }
@@ -216,16 +230,12 @@ private struct LoginItemSettings: View {
 
   private func setEnabled(_ enabled: Bool) {
     refresh()
-    if enabled && status == .requiresApproval {
-      SMAppService.openSystemSettingsLoginItems()
-      return
-    }
-    guard enabled != (status == .enabled) else { return }
     do {
-      if enabled {
-        try SMAppService.mainApp.register()
-      } else {
-        try SMAppService.mainApp.unregister()
+      switch LoginItemAction.resolve(enabled: enabled, status: status) {
+      case .requestApproval: SMAppService.openSystemSettingsLoginItems()
+      case .register: try SMAppService.mainApp.register()
+      case .unregister: try SMAppService.mainApp.unregister()
+      case .none: break
       }
     } catch {
       failure = "无法更改登录项。\(error.localizedDescription)"
