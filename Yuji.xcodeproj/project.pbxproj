@@ -26,7 +26,6 @@
 		2E53A0D0A6089B4D28E03476 /* Evaluation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CBC9A9F1423D842B79BF9A5 /* Evaluation.swift */; };
 		30C2FC8368F67C022DA4AFEF /* ClipboardStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2E2974DBA845784A7E3A9E8 /* ClipboardStore.swift */; };
 		317E5592EC2459C6264F5869 /* Onboarding.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12AE22DF89306AAB4B849F01 /* Onboarding.swift */; };
-		38DD85689AFFBE6C60AD111A /* ScriptPackageSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F79434A440608B486C598DD /* ScriptPackageSettings.swift */; };
 		3A089E3BAC69310205492D46 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = C125DB8069973210C7ADF88B /* AppIcon.icon */; };
 		3A6E9CEBAF43E1F1F0D73A91 /* ScriptPackage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B0035C61E956AA2CF8BACE0 /* ScriptPackage.swift */; };
 		3A6F8D288B64A6C68D2B1FBF /* Engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C95E80CB217E2D7272C4236A /* Engine.swift */; };
@@ -93,7 +92,6 @@
 		787892D3D275114D5876300B /* Overlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Overlay.swift; sourceTree = "<group>"; };
 		7936EE490D2E578E130288BB /* TaskFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskFile.swift; sourceTree = "<group>"; };
 		7F49E2534695424C9DD2E53C /* Audio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Audio.swift; sourceTree = "<group>"; };
-		7F79434A440608B486C598DD /* ScriptPackageSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScriptPackageSettings.swift; sourceTree = "<group>"; };
 		84D2B34ACAFB8CEC85ABC93E /* FileAutomation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileAutomation.swift; sourceTree = "<group>"; };
 		8503CD38EDED8331C2ED357F /* FileRequirements.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileRequirements.swift; sourceTree = "<group>"; };
 		8CBC9A9F1423D842B79BF9A5 /* Evaluation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Evaluation.swift; sourceTree = "<group>"; };
@@ -200,7 +198,6 @@
 				BC8F1026B1E1690715E1477D /* PythonScript.swift */,
 				3B0035C61E956AA2CF8BACE0 /* ScriptPackage.swift */,
 				F51189F750C55A0BE401715A /* ScriptPackageManager.swift */,
-				7F79434A440608B486C598DD /* ScriptPackageSettings.swift */,
 				E76CCFDA19AEC8951D554B96 /* Session.swift */,
 				FD280A499D6AE369E940F1C4 /* SettingsStyle.swift */,
 				054A467E5C3B984ED0CD8B80 /* Shortcut.swift */,
@@ -362,7 +359,6 @@
 				4BF5184C71405F3A0E5E146B /* Qwen3ASRConfig.swift in Sources */,
 				3A6E9CEBAF43E1F1F0D73A91 /* ScriptPackage.swift in Sources */,
 				A9E4AD5C6690E950A130879C /* ScriptPackageManager.swift in Sources */,
-				38DD85689AFFBE6C60AD111A /* ScriptPackageSettings.swift in Sources */,
 				AFAA4E8EF17D9F771A4F3C39 /* Session.swift in Sources */,
 				B8D4E35025EF08864D6C68A4 /* SettingsStyle.swift in Sources */,
 				1C044CF7D62D054240D81074 /* Shortcut.swift in Sources */,

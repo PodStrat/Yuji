@@ -8,13 +8,12 @@ enum SettingsPane: String, CaseIterable, Identifiable {
   case permissions = "使用与权限"
   case models = "模型管理"
   case shortcuts = "快捷键"
-  case packages = "脚本扩展"
   case dictionary = "个人词典"
   case clipboard = "剪贴板历史"
   case history = "识别历史"
 
   static let input: [Self] = [.permissions, .shortcuts]
-  static let voice: [Self] = [.models, .packages, .dictionary]
+  static let voice: [Self] = [.models, .dictionary]
   static let historyPanes: [Self] = [.clipboard, .history]
 
   var id: Self { self }
@@ -23,7 +22,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     case .permissions: "hand.raised"
     case .models: "arrow.down.circle"
     case .shortcuts: "keyboard"
-    case .packages: "shippingbox"
     case .dictionary: "text.book.closed"
     case .clipboard: "doc.on.clipboard"
     case .history: "clock.arrow.circlepath"
@@ -172,8 +170,6 @@ private struct SettingsView: View {
         .onAppear { owner.modelSettings.reload() }
     case .shortcuts:
       ShortcutSettings(keys: owner.keys)
-    case .packages:
-      ScriptPackageSettings(store: ScriptPackageManager.shared)
     case .dictionary:
       DictionaryView(store: owner.lexicon)
     case .clipboard:
