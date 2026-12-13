@@ -74,6 +74,37 @@ let now = { ProcessInfo.processInfo.systemUptime }
       "Toast did not expire or its expiry erased the clipboard")
     print("No input target: copied full text, transient nonactivating toast, no result window")
 
+    if let flag = CommandLine.arguments.firstIndex(of: "--host-pid"),
+      let raw = CommandLine.arguments.dropFirst(flag + 1).first, let pid = pid_t(raw)
+    {
+      let launchDeadline = ContinuousClock.now + .seconds(5)
+      var url: URL?
+      while ContinuousClock.now < launchDeadline {
+        if let host = NSRunningApplication(processIdentifier: pid),
+          let bundleURL = host.bundleURL,
+          ["local.yuji.paste-only", "local.yuji.acceptance"].contains(host.bundleIdentifier)
+        {
+          url = bundleURL
+          break
+        }
+        try await Task.sleep(for: .milliseconds(30))
+      }
+      if let url {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+          _ = try await NSWorkspace.shared.openApplication(at: url, configuration: .init())
+        }
+        let activateDeadline = ContinuousClock.now + .seconds(3)
+        while NSWorkspace.shared.frontmostApplication?.processIdentifier != pid
+          && ContinuousClock.now < activateDeadline
+        {
+          try await Task.sleep(for: .milliseconds(30))
+        }
+        try require(
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+          "Fixture did not activate")
+      }
+    }
+
     let front = NSWorkspace.shared.frontmostApplication
     overlay.finish(.copied)
     try await Task.sleep(for: .milliseconds(100))
@@ -88,8 +119,9 @@ let now = { ProcessInfo.processInfo.systemUptime }
       "Recording panel moved away from bottom center")
     try require(overlay.bar.toolTip == "听写" && overlay.bar.accessibilityLabel()?.contains("听写") == true,
       "Dictation lost its accessible label")
-    try require(!overlay.panel.isKeyWindow && NSWorkspace.shared.frontmostApplication == front,
-      "Recording took focus from the editor")
+    let currentFront = NSWorkspace.shared.frontmostApplication
+    try require(!overlay.panel.isKeyWindow && currentFront == front,
+      "Recording took focus from the editor (was \(front?.bundleIdentifier ?? "nil"), now \(currentFront?.bundleIdentifier ?? "nil"))")
     print("Visible screen", visible, "recording panel", voiceFrame)
     overlay.show(.listening(.translate))
     overlay.show(.thinking)
@@ -117,19 +149,6 @@ let now = { ProcessInfo.processInfo.systemUptime }
     } catch is CancellationError {}
     try require(
       board.string(forType: .string) == sample, "Cancelled recording changed the clipboard")
-
-    if let flag = CommandLine.arguments.firstIndex(of: "--host-pid"),
-      let raw = CommandLine.arguments.dropFirst(flag + 1).first, let pid = pid_t(raw),
-      let host = NSRunningApplication(processIdentifier: pid), let url = host.bundleURL,
-      ["local.yuji.paste-only", "local.yuji.acceptance"].contains(host.bundleIdentifier)
-    {
-      _ = try await NSWorkspace.shared.openApplication(at: url, configuration: .init())
-      let deadline = ContinuousClock.now + .seconds(2)
-      while NSWorkspace.shared.frontmostApplication?.processIdentifier != pid && ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(30))
-      }
-      try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, "Fixture did not activate")
-    }
 
     if CommandLine.arguments.contains("--with-swallowed-rewrite") {
       guard let target = EditTarget.capture(), target.appID == "local.yuji.acceptance",
@@ -317,6 +336,93 @@ let now = { ProcessInfo.processInfo.systemUptime }
         ownedVersion = systemBoard.changeCount
         print("Focus switch: queued paste copied only, next finished draft went to the new app")
       }
+    }
+
+    if CommandLine.arguments.contains("--with-stale-value-editor") {
+      guard let target = EditTarget.capture(), target.appID == "local.yuji.paste-only",
+        target.isEditable, target.initial == "", target.range == NSRange(location: 0, length: 0)
+      else { throw VoiceError("Focus a fresh StaleValueEditor first") }
+      func received() -> String? {
+        guard let field = target.element else { return nil }
+        var value: CFTypeRef?
+        AXUIElementCopyAttributeValue(field, kAXHelpAttribute as CFString, &value)
+        return value as? String
+      }
+      let systemBoard = NSPasteboard.general
+      let saved = (systemBoard.pasteboardItems ?? []).map { item in
+        let copy = NSPasteboardItem()
+        for type in item.types {
+          if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+        }
+        return copy
+      }
+      var ownedVersion: Int?
+      defer {
+        if systemBoard.changeCount == ownedVersion {
+          systemBoard.clearContents()
+          if !saved.isEmpty { systemBoard.writeObjects(saved) }
+        }
+      }
+      systemBoard.clearContents()
+      systemBoard.setString("原剪贴板", forType: .string)
+      ownedVersion = systemBoard.changeCount
+
+      let s1 = "第一句测试文本，共十八个字在这里。"
+      let d1 = try await DraftDelivery.deliver(s1)
+      ownedVersion = systemBoard.changeCount
+      guard case .inserted(let t1) = d1 else { throw VoiceError("First stale-editor paste failed") }
+      try require(t1.tracksEdits, "First normal paste should preserve edit tracking")
+      try require(received() == s1 && systemBoard.string(forType: .string) == "原剪贴板",
+        "First stale-editor paste did not deliver or restore clipboard")
+
+      let s2 = "第二句测试文本，粘贴后 AXValue 不会更新。"
+      let t2Start = now()
+      let d2 = try await DraftDelivery.deliver(s2)
+      let t2Elapsed = now() - t2Start
+      ownedVersion = systemBoard.changeCount
+      guard case .inserted(let t2) = d2 else { throw VoiceError("Second stale-editor paste failed") }
+      try require(!t2.tracksEdits, "Stale AXValue paste must disable edit tracking")
+      try require(t2Elapsed < 0.6, "Second stale-editor paste hit full timeout (\(t2Elapsed)s)")
+      try require(received() == s1 + s2 && systemBoard.string(forType: .string) == "原剪贴板",
+        "Second stale-editor paste did not deliver or restore clipboard")
+
+      guard let staleSnapshot = EditTarget.capture(), let staleRange = staleSnapshot.range,
+        let staleInitial = staleSnapshot.initial,
+        NSMaxRange(staleRange) > (staleInitial as NSString).length
+      else { throw VoiceError("StaleValueEditor did not expose out-of-bounds caret") }
+
+      let s3 = "第三句测试文本，起点光标已经超出旧 AXValue 长度。"
+      let t3Start = now()
+      let d3 = try await DraftDelivery.deliver(s3)
+      let t3Elapsed = now() - t3Start
+      ownedVersion = systemBoard.changeCount
+      guard case .inserted(let t3) = d3 else { throw VoiceError("Third stale-editor paste failed") }
+      try require(!t3.tracksEdits, "Third stale AXValue paste must disable edit tracking")
+      try require(t3Elapsed < 0.6, "Third stale-editor paste hit full timeout (\(t3Elapsed)s)")
+      try require(received() == s1 + s2 + s3 && systemBoard.string(forType: .string) == "原剪贴板",
+        "Third stale-editor paste did not deliver or restore clipboard")
+
+      guard let compTarget = EditTarget.capture() else { throw VoiceError("Missing composition target") }
+      let s4 = "第四句语音写作内容。"
+      let t4Start = now()
+      let d4 = try await DraftDelivery.deliverComposition(
+        s4, to: compTarget, clipboardVersion: systemBoard.changeCount)
+      let t4Elapsed = now() - t4Start
+      ownedVersion = systemBoard.changeCount
+      guard case .inserted = d4 else { throw VoiceError("Composition on stale AXValue editor failed") }
+      try require(t4Elapsed < 0.6, "Composition on stale AXValue editor hit full timeout (\(t4Elapsed)s)")
+      try require(received() == s1 + s2 + s3 + s4 && systemBoard.string(forType: .string) == "原剪贴板",
+        "Composition on stale AXValue editor did not deliver or restore clipboard")
+
+      guard let swallowTarget = EditTarget.capture() else { throw VoiceError("Missing swallow target") }
+      let d5 = try await DraftDelivery.deliverComposition(
+        "SWALLOW_COMPOSITION", to: swallowTarget, clipboardVersion: systemBoard.changeCount)
+      ownedVersion = systemBoard.changeCount
+      guard case .copied = d5 else { throw VoiceError("Swallowed composition was not kept on clipboard") }
+      try require(systemBoard.string(forType: .string) == "SWALLOW_COMPOSITION"
+        && received() == s1 + s2 + s3 + s4,
+        "Swallowed composition modified draft or lost clipboard")
+      print("Stale AXValue editor: multi-turn pastes and composition succeeded without 1s stall")
     }
 
     if CommandLine.arguments.contains("--with-editor") {

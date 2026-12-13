@@ -312,6 +312,7 @@ enum DraftDelivery {
       switch await target.paste(text, replacing: selection, compositionVersion: compositionVersion,
         verifiedTargetOnly: verifiedTargetOnly) {
       case .verified: return .inserted(target)
+      case .verifiedCaret: return .inserted(target.withoutEditTracking())
       case .posted: return verifiedTargetOnly ? .rewriteRetained :
         (compositionVersion == nil ? .pasteRequested : .unverifiedCompositionPaste)
       case .unverifiedRewriteCopied: return .unverifiedRewriteCopied
@@ -347,8 +348,9 @@ struct EditTarget {
   let initial: String?
   private let window: AXUIElement?
   private let frame: CGRect?
-  private let chromiumNode: NSNumber?
+  private let chromiumNode: String?
   private let isCodexComposer: Bool
+  private(set) var tracksEdits: Bool
 
   @MainActor static func captureSelection(in app: NSRunningApplication) async throws
     -> RewriteSelection?
@@ -426,7 +428,7 @@ struct EditTarget {
       let window = elementAttr(root, kAXFocusedWindowAttribute) else { return nil }
     return EditTarget(pid: app.processIdentifier, appID: app.bundleIdentifier ?? "", element: nil,
       range: nil, initial: nil, window: window, frame: nil, chromiumNode: nil,
-      isCodexComposer: false)
+      isCodexComposer: false, tracksEdits: false)
   }
 
   private static func capture(
@@ -471,8 +473,42 @@ struct EditTarget {
       pid: app.processIdentifier, appID: appID, element: e, range: caret, initial: value,
       window: elementAttr(e, kAXWindowAttribute) ?? elementAttr(root, kAXFocusedWindowAttribute),
       frame: rect(e),
-      chromiumNode: chromiumNode as? NSNumber,
-      isCodexComposer: composer)
+      chromiumNode: Self.chromiumNodeID(chromiumNode),
+      isCodexComposer: composer, tracksEdits: true)
+  }
+
+  func withoutEditTracking() -> Self {
+    var copy = self
+    copy.tracksEdits = false
+    return copy
+  }
+
+  static func chromiumNodeID(_ value: CFTypeRef?) -> String? {
+    if let id = value as? String, !id.isEmpty { return id }
+    if let id = value as? NSNumber { return id.stringValue }
+    return nil
+  }
+
+  static func expectedInsertion(_ text: String, at range: NSRange?, in initial: String?) -> String? {
+    guard let range, let initial, NSMaxRange(range) <= (initial as NSString).length else {
+      return nil
+    }
+    return (initial as NSString).replacingCharacters(in: range, with: text)
+  }
+
+  static func staleValueCaretAdvanced(
+    _ text: String, from range: NSRange?, initial: String?,
+    to currentRange: NSRange?, currentInitial: String?,
+    isChromium: Bool, allowInBoundsAdvance: Bool
+  ) -> Bool {
+    let added = text.utf16.count
+    guard added > 0, let range, let currentRange, let initial, let currentInitial,
+      currentInitial == initial
+    else { return false }
+    let expectedCaret = NSRange(location: range.location + added, length: 0)
+    guard currentRange == expectedCaret else { return false }
+    if expectedCaret.location > (currentInitial as NSString).length { return true }
+    return isChromium && allowInBoundsAdvance && added > 1 && range.length != added
   }
   var precedingText: String {
     guard let initial, let pos = range?.location, pos <= (initial as NSString).length else {
@@ -527,7 +563,7 @@ struct EditTarget {
   }
 
   fileprivate enum PasteResult {
-    case notPosted, rejected, posted, partiallyPosted, verified(EditTarget)
+    case notPosted, rejected, posted, partiallyPosted, verified(EditTarget), verifiedCaret(EditTarget)
     case copied, unverifiedRewriteCopied, clipboardChanged, clipboardBackupUnavailable
   }
 
@@ -558,6 +594,7 @@ struct EditTarget {
     // pastes insert inline. Confirm each paste and its caret before continuing.
     var target = self
     var start = text.startIndex
+    var usedCaretVerification = false
     while start < text.endIndex {
       var end = start
       var length = 0
@@ -581,6 +618,9 @@ struct EditTarget {
       let result = await target.insertOnce(part, nextCaret: nextCaret)
       switch result {
       case .verified(let written): target = written
+      case .verifiedCaret(let written):
+        target = written
+        usedCaretVerification = true
       case .notPosted where start != text.startIndex,
         .clipboardBackupUnavailable where start != text.startIndex,
         .posted where end != text.endIndex:
@@ -589,7 +629,7 @@ struct EditTarget {
       }
       start = end
     }
-    return .verified(target)
+    return usedCaretVerification ? .verifiedCaret(target) : .verified(target)
   }
 
   @MainActor private func insertOnce(
@@ -598,11 +638,7 @@ struct EditTarget {
   ) async -> PasteResult {
     guard !Task.isCancelled, let live = Self.capture(), sameDestination(live),
       live.range == range, (range == nil || live.initial == initial) else { return .notPosted }
-    var expected: String?
-    if let range, let original = initial {
-      guard NSMaxRange(range) <= (original as NSString).length else { return .notPosted }
-      expected = (original as NSString).replacingCharacters(in: range, with: text)
-    }
+    let expected = Self.expectedInsertion(text, at: range, in: initial)
     let board = NSPasteboard.general
     let before = board.changeCount
     if let clipboardVersion, before != clipboardVersion { return .clipboardChanged }
@@ -631,7 +667,9 @@ struct EditTarget {
         try? await Task.sleep(for: .seconds(1))
         return PasteResult.posted
       }
-      return await verifyPaste(text, expected: expected, nextCaret: nextCaret, reportRejection: confirmedFailureOnly)
+      return await verifyPaste(
+        text, expected: expected, nextCaret: nextCaret, reportRejection: confirmedFailureOnly,
+        allowInBoundsCaretVerification: clipboardVersion == nil || confirmedFailureOnly)
     }.value
     // Keep the existing draft only when the composition paste is known to have failed.
     // Unreadable editors are not evidence of failure, and must never trigger a second paste.
@@ -651,12 +689,14 @@ struct EditTarget {
   }
 
   @MainActor private func verifyPaste(
-    _ text: String, expected: String?, nextCaret: NSRange?, reportRejection: Bool
+    _ text: String, expected: String?, nextCaret: NSRange?, reportRejection: Bool,
+    allowInBoundsCaretVerification: Bool
   ) async -> PasteResult {
     // Codex can replace its empty AXGroup with an AXTextArea on first input.
     // Read the live editor instead of verifying through the old proxy.
     let until = ProcessInfo.processInfo.systemUptime + 1.0
     var stayedUnchanged = true
+    var caretVerifiedAt: TimeInterval?
     repeat {
       let currentEditor = Self.capture()
       if let current = currentEditor, nextCaret == nil || current.range == nextCaret,
@@ -677,11 +717,38 @@ struct EditTarget {
             return .verified(current)
           }
         }
+        if Self.staleValueCaretAdvanced(
+          text, from: range, initial: initial,
+          to: current.range, currentInitial: current.initial,
+          isChromium: chromiumNode != nil, allowInBoundsAdvance: allowInBoundsCaretVerification)
+        {
+          let timestamp = ProcessInfo.processInfo.systemUptime
+          if let since = caretVerifiedAt {
+            if timestamp - since >= 0.1 { return .verifiedCaret(current) }
+          } else {
+            caretVerifiedAt = timestamp
+          }
+        } else {
+          caretVerifiedAt = nil
+        }
+      } else {
+        caretVerifiedAt = nil
       }
       if reportRejection, !confirmedUnchangedEditor(currentEditor) { stayedUnchanged = false }
       try? await Task.sleep(for: .milliseconds(16))
     } while ProcessInfo.processInfo.systemUptime < until
-    if reportRejection && stayedUnchanged && confirmedUnchangedEditor(Self.capture()) { return .rejected }
+    let finalEditor = Self.capture()
+    if caretVerifiedAt != nil, let final = finalEditor,
+      nextCaret == nil || final.range == nextCaret,
+      sameEditor(final) || (isCodexComposer && final.isCodexComposer && sameWindow(final)),
+      Self.staleValueCaretAdvanced(
+        text, from: range, initial: initial,
+        to: final.range, currentInitial: final.initial,
+        isChromium: chromiumNode != nil, allowInBoundsAdvance: allowInBoundsCaretVerification)
+    {
+      return .verifiedCaret(final)
+    }
+    if reportRejection && stayedUnchanged && confirmedUnchangedEditor(finalEditor) { return .rejected }
     return .posted
   }
   private func confirmedUnchangedEditor(_ current: Self?) -> Bool {
@@ -704,7 +771,7 @@ struct EditTarget {
   }
 
   func editedFragment(original: String) -> String? {
-    guard let live = Self.capture(), sameEditor(live), let initial, let range,
+    guard tracksEdits, let live = Self.capture(), sameEditor(live), let initial, let range,
       NSMaxRange(range) <= (initial as NSString).length, let value = live.initial
     else { return nil }
     let before = (initial as NSString).substring(to: range.location)

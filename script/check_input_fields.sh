@@ -39,3 +39,4 @@ check_editor AcceptanceHost local.yuji.acceptance --with-editor
 check_editor AcceptanceHost local.yuji.acceptance --with-readonly-editor
 check_editor AcceptanceHost local.yuji.acceptance --with-swallowed-rewrite
 check_editor PasteOnlyHost local.yuji.paste-only --with-paste-only-editor -parse-as-library
+check_editor PasteOnlyHost local.yuji.paste-only --with-stale-value-editor -parse-as-library

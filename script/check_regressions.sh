@@ -21,5 +21,6 @@ check file-history Sources/{Personalization,Language,Shortcut}.swift Verificatio
 check task-file Sources/TaskFile.swift Verification/TaskFileChecks.swift
 check model-download Sources/{ModelDownload,NetworkRecovery}.swift Verification/ModelDownloadChecks.swift
 check legacy-update-models Sources/ModelInventory.swift Verification/{LegacyUpdater,UpdateChecks}.swift
+check target-delivery Sources/{Target,Personalization,Shortcut,Language}.swift Verification/TargetDeliveryChecks.swift
 python3 -B benchmark/Fidelity/run.py verify
 ./script/check_clipboard.sh

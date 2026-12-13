@@ -627,7 +627,8 @@ private enum CapturePurpose {
     }
     working = nil
     overlay.finish(delivery)
-    if case .voice(let learn, _) = capture.purpose, case .inserted(let target) = delivery, let record {
+    if case .voice(let learn, _) = capture.purpose, case .inserted(let target) = delivery,
+      target.tracksEdits, let record {
       edits.track(target, text, id: record, mode: learn, lexicon: lexicon)
     }
     scheduleIdle()
