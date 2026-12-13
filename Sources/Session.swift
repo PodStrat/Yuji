@@ -70,6 +70,11 @@ private enum CapturePurpose {
   private var statusUpdateItem: NSMenuItem?
   var busy: Bool { modelSettings.running || selectionTask != nil || active != nil || working != nil }
   func applicationDidFinishLaunching(_ notification: Notification) {
+    // Connecting the correction callback below creates the vocabulary database.
+    let defaults = UserDefaults.standard
+    let firstLaunch = !defaults.bool(forKey: "hasLaunched")
+      && !defaults.bool(forKey: "onboardingCompleted")
+      && !FileManager.default.fileExists(atPath: Lexicon.storageURL.path)
     // An update from an older version can leave a temporary draft pasteboard.
     if let name = UserDefaults.standard.string(forKey: "updateDraftHandoff") {
       if name.hasPrefix("local.yuji.upgrade.") { NSPasteboard(name: .init(name)).releaseGlobally() }
@@ -160,10 +165,6 @@ private enum CapturePurpose {
     if CommandLine.arguments.contains("--check-for-updates") {
       DispatchQueue.main.async { self.checkForUpdates() }
     } else {
-      let defaults = UserDefaults.standard
-      let firstLaunch = !defaults.bool(forKey: "hasLaunched")
-        && !defaults.bool(forKey: "onboardingCompleted")
-        && !FileManager.default.fileExists(atPath: Lexicon.storageURL.path)
       defaults.set(true, forKey: "hasLaunched")
       if firstLaunch {
         ui.onboarding()

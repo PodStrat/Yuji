@@ -1,4 +1,3 @@
-import AVFoundation
 import AppKit
 import SwiftUI
 
@@ -33,21 +32,24 @@ private enum OnboardingInk {
 }
 
 private enum OnboardingStep: Int, CaseIterable, Identifiable {
-  case welcome, dictate, translate, rewrite, dictionary, permissions, models, done
+  case welcome, dictate, translate, rewrite, files, clipboard, dictionary, permissions, models, done
   var id: Int { rawValue }
   var title: String {
     switch self {
-    case .welcome, .done: return ""
-    case .dictate: return "说完，就成稿。"
-    case .translate: return "说中文，写英文。"
-    case .rewrite: return "说一句，改一段。"
-    case .dictionary: return "它会记住这个词。"
-    case .permissions: return "开启权限。"
-    case .models: return "离线模型。"
+    case .welcome: return "欢迎使用语记"
+    case .done: return "可以开始说了"
+    case .dictate: return "说到一半改口也没关系"
+    case .translate: return "说中文写英文，也能反过来"
+    case .rewrite: return "用一句话改写或起草"
+    case .files: return "选中文件，直接说你想怎么处理"
+    case .clipboard: return "找回刚才复制的内容"
+    case .dictionary: return "找回成稿，纠正听错的词"
+    case .permissions: return "开启权限"
+    case .models: return "下载离线模型"
     }
   }
   var introducesFeatures: Bool {
-    (OnboardingStep.dictate.rawValue...OnboardingStep.dictionary.rawValue).contains(rawValue)
+    rawValue < OnboardingStep.permissions.rawValue
   }
 }
 
@@ -59,7 +61,9 @@ struct OnboardingView: View {
   @ObservedObject var keys: Hotkeys
   let onFinish: () -> Void
 
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var step: OnboardingStep = .welcome
+  @State private var skippedFrom: OnboardingStep?
   private var modelsReady: Bool {
     !settings.running && ModelRole.allCases.allSatisfy { role in
       guard let choice = settings.choices[role], settings.activeIDs[role] == choice,
@@ -90,6 +94,7 @@ struct OnboardingView: View {
       .padding(.bottom, 24)
     }
     .frame(minWidth: Self.windowSize.width, minHeight: Self.windowSize.height)
+    .tint(OnboardingInk.green)
   }
 
   // MARK: 骨架
@@ -117,10 +122,13 @@ struct OnboardingView: View {
         .foregroundStyle(OnboardingInk.ink)
       Spacer(minLength: 0)
       if step.introducesFeatures {
-        Button("跳过介绍") { go(.permissions) }
-          .buttonStyle(.plain)
-          .font(.system(size: 12))
-          .foregroundStyle(OnboardingInk.inkFaint)
+        Button("跳过介绍") {
+          skippedFrom = step
+          go(.permissions)
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 12))
+        .foregroundStyle(OnboardingInk.inkFaint)
       }
     }
     .frame(height: 28)
@@ -138,11 +146,18 @@ struct OnboardingView: View {
             .frame(width: item == step ? 22 : 12, height: 3)
         }
       }
-      .animation(.easeInOut(duration: 0.3), value: step)
+      .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: step)
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel("第 \(step.rawValue + 1) 步，共 \(OnboardingStep.allCases.count) 步")
       Spacer(minLength: 0)
       if step != .welcome {
         Button {
-          go(OnboardingStep(rawValue: step.rawValue - 1) ?? .welcome)
+          if step == .permissions, let skippedFrom {
+            go(skippedFrom)
+            self.skippedFrom = nil
+          } else {
+            go(OnboardingStep(rawValue: step.rawValue - 1) ?? .welcome)
+          }
         } label: {
           Image(systemName: "chevron.left")
             .font(.system(size: 12, weight: .semibold))
@@ -163,7 +178,7 @@ struct OnboardingView: View {
 
   private var primaryLabel: String {
     switch step {
-    case .welcome: return "开始"
+    case .welcome: return "看看怎么用"
     case .permissions: return owner.permissionsReady ? "继续" : "等待授权"
     case .models:
       if modelsReady { return "继续" }
@@ -194,7 +209,7 @@ struct OnboardingView: View {
   }
 
   private func go(_ target: OnboardingStep) {
-    withAnimation(.easeInOut(duration: 0.34)) { step = target }
+    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.28)) { step = target }
   }
 
   // MARK: 分步内容
@@ -204,38 +219,87 @@ struct OnboardingView: View {
     case .welcome:
       welcome
     case .dictate:
-      lesson { DictateDemo(shortcut: keys.bindings.dictate) }
+      lesson("把光标放在输入框里，按一下 \(keys.bindings.dictate.title) 开始说话，再按一下写入整理好的文字。") {
+        DictateDemo()
+      }
     case .translate:
-      lesson { TranslateDemo(shortcut: keys.bindings.translate) }
+      let shortcut = keys.bindings.translate.title.replacingOccurrences(of: "⇧", with: "Shift")
+      lesson("按 \(shortcut) 开始说话，说完按 \(keys.bindings.dictate.title)，译文就会写到光标处。") {
+        TranslateDemo()
+      }
     case .rewrite:
-      lesson { RewriteDemo(shortcut: keys.bindings.rewrite) }
+      lesson(taskHint) {
+        TaskDemo(examples: [.rewrite, .compose],
+          note: "选中文字，语记会替换原文。没有选中文字时，新稿会写到光标处。")
+      }
+    case .files:
+      lesson(taskHint + "一次可以处理多个文件。") {
+        TaskDemo(examples: [.photos, .pdf, .excel],
+          note: "语记在本机处理副本，结果另存到原文件夹。屏幕底部可查看进度，按 Esc 可取消。")
+      }
+    case .clipboard:
+      lesson(clipboardHint) { ClipboardDemo() }
     case .dictionary:
-      lesson { DictionaryDemo() }
+      lesson("在「设置 → 识别历史」复制成稿或纠正文字。常用的人名、项目名也可以直接加进个人词典。") {
+        HistoryDemo()
+      }
     case .permissions:
-      setup { PermissionSetup(owner: owner, usesFn: keys.usesFn) }
+      setup(caption: "语记不保存录音。你可以随时在系统设置中管理这两项权限。") {
+        PermissionSetup(owner: owner, usesFn: keys.usesFn)
+      }
     case .models:
-      setup(caption: modelsReady ? nil : modelDownloadCaption) {
-        ModelSetup(owner: owner, settings: settings, ready: modelsReady)
+      setup(caption: modelsReady ? "听写、翻译和语音任务现在都能离线使用。" : modelDownloadCaption) {
+        ModelSetup(settings: settings, ready: modelsReady)
       }
     case .done:
       finished
     }
   }
 
+  private var taskHint: String {
+    guard let shortcut = keys.bindings.rewrite else { return "请先在「设置 → 快捷键」设置语音任务快捷键。" }
+    return "按 \(shortcut.title)，用自己的话下指令，说完再按一次。"
+  }
+
+  private var clipboardHint: String {
+    let open = keys.bindings.clipboard.map { "按 \($0.title)" } ?? "从菜单栏打开「剪贴板历史」"
+    return "\(open)，输入关键词，用方向键选中记录，按回车粘贴到原来的输入框。"
+  }
+
   private var welcome: some View {
-    VStack(spacing: 20) {
+    VStack(spacing: 18) {
       Image(nsImage: NSApp.applicationIconImage)
         .resizable()
-        .frame(width: 72, height: 72)
-      Text("语记")
-        .font(.system(size: 42, weight: .semibold))
-        .tracking(3)
-        .foregroundStyle(OnboardingInk.ink)
-      Text("按下 \(keys.bindings.dictate.title)，在光标处听写。")
-        .font(.system(size: 16))
-        .foregroundStyle(OnboardingInk.inkSoft)
+        .frame(width: 76, height: 76)
+      titleBlock("下载模型后，语音和文件都在这台 Mac 上处理，无需注册。")
+      VStack(spacing: 0) {
+        overviewRow("waveform", "听写", "说出想写的话，自动整理口误和断句", keys.bindings.dictate)
+        overviewRow("character.bubble", "中英互译", "直接把译文写进邮件或消息", keys.bindings.translate)
+        overviewRow("wand.and.stars", "语音任务", "说出要求，起草、改写或处理文件", keys.bindings.rewrite)
+        overviewRow("clipboard", "剪贴板历史", "搜索成稿、文字、图片和文件", keys.bindings.clipboard)
+      }
+      .padding(.horizontal, 22)
+      .padding(.vertical, 8)
+      .frame(maxWidth: 560)
+      .background(OnboardingInk.card, in: RoundedRectangle(cornerRadius: 20))
     }
-    .padding(.bottom, 20)
+  }
+
+  private func overviewRow(_ icon: String, _ label: String, _ detail: String, _ shortcut: Shortcut?) -> some View {
+    HStack(spacing: 12) {
+      Image(systemName: icon)
+        .font(.system(size: 16))
+        .foregroundStyle(OnboardingInk.green)
+        .frame(width: 22)
+        .accessibilityHidden(true)
+      Text(label).fontWeight(.semibold).foregroundStyle(OnboardingInk.ink)
+        .frame(width: 72, alignment: .leading)
+      Text(detail).foregroundStyle(OnboardingInk.inkSoft)
+      Spacer(minLength: 4)
+      if let shortcut { KeyHint(keys: shortcut.keyTitles) }
+    }
+    .font(.system(size: 13))
+    .frame(minHeight: 43)
   }
 
   private var finished: some View {
@@ -246,25 +310,29 @@ struct OnboardingView: View {
           .font(.system(size: 30, weight: .semibold))
           .foregroundStyle(OnboardingInk.green)
       }
-      Text("可以开始说了。")
-        .font(.system(size: 32, weight: .semibold))
-        .foregroundStyle(OnboardingInk.ink)
+      titleBlock("打开备忘录，按一下 \(keys.bindings.dictate.title)，说「明天三点，不对，四点见」，再按一下 \(keys.bindings.dictate.title)。")
       HStack(spacing: 24) {
         ShortcutNote(keys: keys.bindings.dictate.keyTitles, title: "听写")
         ShortcutNote(keys: keys.bindings.translate.keyTitles, title: "翻译")
         if let rewrite = keys.bindings.rewrite {
           ShortcutNote(keys: rewrite.keyTitles, title: "语音任务")
         }
+        if let clipboard = keys.bindings.clipboard {
+          ShortcutNote(keys: clipboard.keyTitles, title: "剪贴板历史")
+        }
       }
+      Text("点击菜单栏的语记图标，打开「设置」可更改快捷键、管理词典和查看历史。")
+        .font(.system(size: 13))
+        .foregroundStyle(OnboardingInk.inkSoft)
     }
     .padding(.bottom, 12)
   }
 
   private func lesson<Demo: View>(
-    @ViewBuilder demo: () -> Demo
+    _ caption: String, @ViewBuilder demo: () -> Demo
   ) -> some View {
     VStack(spacing: 18) {
-      titleBlock(nil)
+      titleBlock(caption)
       DemoStage { demo().frame(maxWidth: 690) }
     }
     .frame(maxWidth: 720)
@@ -275,7 +343,7 @@ struct OnboardingView: View {
   ) -> some View {
     VStack(spacing: 28) {
       titleBlock(caption)
-      content().frame(maxWidth: 580)
+      content().frame(maxWidth: 650)
     }
     .frame(maxWidth: 720)
   }
@@ -288,6 +356,7 @@ struct OnboardingView: View {
         .foregroundStyle(OnboardingInk.ink)
       if let caption {
         Text(caption)
+          .multilineTextAlignment(.center)
           .font(.system(size: 13))
           .foregroundStyle(OnboardingInk.inkSoft)
       }
@@ -316,285 +385,210 @@ struct OnboardingView: View {
   }
 
   private var title: String {
-    step == .models && modelsReady ? "模型已就绪。" : step.title
+    step == .models && modelsReady ? "模型已就绪" : step.title
   }
 }
 
 // MARK: - 功能演示
 
 private struct DictateDemo: View {
-  let shortcut: Shortcut
-  @State private var phase = 0
-  private let first = "嗯，会议定在周四下午三点，"
-  private let second = "不对，改到周五下午三点。请带上第二版预算。"
-  private let clean = "会议定在周五下午三点，请带上第二版预算。"
-  private var listening: Bool { (1...3).contains(phase) }
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
-    ZStack(alignment: .topTrailing) {
-      MockEditor(app: "备忘录") {
-        Group {
-          if phase == 0 {
-            Text("写在这里…").foregroundStyle(OnboardingInk.inkFaint)
-          } else if phase < 4 {
-            HStack(alignment: .center, spacing: 3) {
-              Text(phase >= 3 ? first + second : phase == 2 ? first : "")
-              if listening { Caret() }
-            }
-          } else {
-            Text(clean)
-              .padding(.horizontal, 5)
-              .padding(.vertical, 2)
-              .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                  .fill(OnboardingInk.highlight))
-          }
-        }
-        .font(.system(size: 16))
-        .foregroundStyle(OnboardingInk.ink)
-        .lineSpacing(5)
-        .frame(maxWidth: .infinity, alignment: .leading)
-      }
-      KeyHint(keys: shortcut.keyTitles, active: listening)
-        .padding(.top, 18)
-        .padding(.trailing, 18)
-    }
-    .overlay(alignment: .bottom) {
-      if listening {
+    VStack(spacing: 4) {
+      if !reduceMotion {
         VoicePill()
           .frame(width: 210, height: 70)
           .allowsHitTesting(false)
-          .transition(.scale(scale: 0.9).combined(with: .opacity))
+          .accessibilityHidden(true)
       }
-    }
-    .task { await loop() }
-  }
-
-  @MainActor private func loop() async {
-    while !Task.isCancelled {
-      phase = 0
-      guard await onboardingPause(0.9) else { return }
-      withAnimation(.easeOut(duration: 0.25)) { phase = 1 }
-      guard await onboardingPause(1.5) else { return }
-      withAnimation(.easeOut(duration: 0.3)) { phase = 2 }
-      guard await onboardingPause(1.8) else { return }
-      withAnimation(.easeOut(duration: 0.3)) { phase = 3 }
-      guard await onboardingPause(0.9) else { return }
-      withAnimation(.easeInOut(duration: 0.35)) { phase = 4 }
-      guard await onboardingPause(2.6) else { return }
+      HStack(spacing: 14) {
+        ExamplePanel(icon: "mic", label: "你说",
+          text: "嗯，会议定在周四下午三点，不对，改到周五下午三点。请带上第二版预算。", highlight: "周四")
+        Image(systemName: "arrow.right").foregroundStyle(OnboardingInk.green)
+        ExamplePanel(icon: "square.and.pencil", label: "写入备忘录",
+          text: "会议定在周五下午三点，请带上第二版预算。", emphasized: true, highlight: "周五")
+      }
     }
   }
 }
 
 private struct TranslateDemo: View {
-  let shortcut: Shortcut
-  @State private var phase = 0
-  private let chinese = "这周四之前，把第二版预算发给我。"
-  private let english = "Send me the second draft of the budget before Thursday."
-  private let partial = "Send me the second draft"
+  @State private var toEnglish = true
+  private let chinese = "请在周四前把第二版预算发给我。"
+  private let english = "Please send me the second draft of the budget before Thursday."
 
   var body: some View {
-    VStack(spacing: 16) {
-      KeyHint(keys: shortcut.keyTitles, active: phase >= 1)
-      HStack(spacing: 18) {
-        panel("中文", chinese, muted: false)
-        ZStack {
-          Circle().fill(OnboardingInk.green).frame(width: 34, height: 34)
-          Image(systemName: "arrow.right")
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(OnboardingInk.onGreen)
-        }
-        .opacity(phase >= 2 ? 1 : 0.3)
-        .animation(.easeInOut(duration: 0.3), value: phase)
-        panel(
-          "ENGLISH", phase >= 3 ? english : phase == 2 ? partial : "", muted: phase < 2)
+    VStack(spacing: 18) {
+      Picker("翻译示例", selection: $toEnglish) {
+        Text("中文译英文").tag(true)
+        Text("英文译中文").tag(false)
+      }
+      .pickerStyle(.segmented)
+      .labelsHidden()
+      .fixedSize()
+      HStack(spacing: 14) {
+        ExamplePanel(icon: "mic", label: "你说", text: toEnglish ? chinese : english)
+        Image(systemName: "arrow.right").foregroundStyle(OnboardingInk.green)
+        ExamplePanel(icon: "envelope", label: "写入邮件",
+          text: toEnglish ? english : chinese, emphasized: true)
       }
     }
-    .task { await loop() }
   }
+}
 
-  private func panel(_ label: String, _ text: String, muted: Bool) -> some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Text(label)
-        .font(.system(size: 9, weight: .semibold))
-        .tracking(1.4)
-        .foregroundStyle(OnboardingInk.inkFaint)
-      if text.isEmpty {
-        if phase >= 1 {
-          HStack(spacing: 7) {
-            ProgressView().controlSize(.small)
-            Text("翻译中…").font(.system(size: 13)).foregroundStyle(OnboardingInk.inkFaint)
+private struct TaskExample {
+  let title: String
+  let source: String
+  let command: String
+  let result: String
+  var fileIcon: String? = nil
+
+  static let rewrite = Self(
+    title: "改写选中文字", source: "把第二版预算发给我，今天下班前就要。",
+    command: "把这句话改得客气一点", result: "方便在今天下班前把第二版预算发给我吗？谢谢！")
+  static let compose = Self(
+    title: "从空白处起草", source: "光标在空白的消息框里",
+    command: "写条通知，明天下午两点在一号会议室开会", result: "请大家明天下午两点到一号会议室开会，谢谢！")
+  static let photos = Self(
+    title: "压缩照片", source: "海边.png、日落.png",
+    command: "把这两张照片转成 JPG，每张压到 150 KB 以下",
+    result: "两张 JPG 照片", fileIcon: "photo.on.rectangle")
+  static let pdf = Self(
+    title: "合成 PDF", source: "手稿 1.png、手稿 2.png",
+    command: "把这两张图片合成一个 PDF，每张一页",
+    result: "一份两页的 PDF", fileIcon: "doc.richtext")
+  static let excel = Self(
+    title: "转成 Excel", source: "报名名单.csv",
+    command: "把这份名单转成 Excel，保留表头和所有行",
+    result: "一份 Excel 表格（.xlsx）", fileIcon: "tablecells")
+}
+
+private struct TaskDemo: View {
+  let examples: [TaskExample]
+  let note: String
+  @State private var index = 0
+
+  var body: some View {
+    let example = examples[index]
+    VStack(spacing: 14) {
+      HStack(spacing: 10) {
+        Text("指令示例")
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(OnboardingInk.inkSoft)
+        Picker("切换示例", selection: $index) {
+          ForEach(examples.indices, id: \.self) { i in Text(examples[i].title).tag(i) }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+      }
+      CommandBubble(text: example.command)
+      HStack(spacing: 14) {
+        ExamplePanel(icon: example.fileIcon ?? "square.and.pencil",
+          label: example.fileIcon == nil ? "输入框" : "选中的文件", text: example.source)
+        Image(systemName: "arrow.right").foregroundStyle(OnboardingInk.green)
+        ExamplePanel(icon: "checkmark.circle",
+          label: example.fileIcon == nil ? "成稿" : "另存结果", text: example.result, emphasized: true)
+      }
+      demoNote(note)
+    }
+  }
+}
+
+private struct ClipboardDemo: View {
+  @State private var selection = "西岸美术馆"
+
+  var body: some View {
+    VStack(spacing: 14) {
+      HStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
+          Label("西岸", systemImage: "magnifyingglass")
+            .foregroundStyle(OnboardingInk.inkSoft)
+          Divider()
+          ForEach(["西岸美术馆", "西岸艺术中心"], id: \.self) { item in
+            let selected = selection == item
+            Button {
+              selection = item
+            } label: {
+              HStack {
+                Text(item)
+                Spacer()
+                if selected { Image(systemName: "return") }
+              }
+              .padding(9)
+              .foregroundStyle(selected ? OnboardingInk.onGreen : OnboardingInk.ink)
+              .background(selected ? OnboardingInk.green : .clear, in: RoundedRectangle(cornerRadius: 8))
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
           }
         }
-      } else {
-        Text(text)
-          .font(.system(size: 16))
-          .foregroundStyle(OnboardingInk.ink)
-          .lineSpacing(5)
+        .foregroundStyle(OnboardingInk.ink)
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(OnboardingInk.panel, in: RoundedRectangle(cornerRadius: 16))
+        Image(systemName: "arrow.right").foregroundStyle(OnboardingInk.green)
+        ExamplePanel(icon: "message", label: "粘贴到消息",
+          text: "我们明天去\(selection)", emphasized: true, highlight: selection)
       }
-      Spacer(minLength: 0)
-    }
-    .padding(18)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .background(
-      RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .fill(OnboardingInk.panel))
-    .overlay(
-      RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .strokeBorder(muted ? Color.clear : OnboardingInk.panelEdge, lineWidth: 1))
-  }
-
-  @MainActor private func loop() async {
-    while !Task.isCancelled {
-      phase = 0
-      guard await onboardingPause(0.8) else { return }
-      withAnimation(.easeOut(duration: 0.25)) { phase = 1 }
-      guard await onboardingPause(1.3) else { return }
-      withAnimation(.easeOut(duration: 0.3)) { phase = 2 }
-      guard await onboardingPause(1.4) else { return }
-      withAnimation(.easeOut(duration: 0.35)) { phase = 3 }
-      guard await onboardingPause(3.0) else { return }
+      demoNote(
+        "默认收录语记成稿。要记录复制的文字、图片和文件，可在「设置 → 使用与权限」开启自动收录。\n"
+          + "记录只保存在本机。复制密码前，建议先暂停收录。")
     }
   }
 }
 
-private struct RewriteDemo: View {
-  let shortcut: Shortcut?
-  @State private var phase = 0
-  private let original = "本周我们完成了接口联调、文档更新，并通知了同事。"
-  private let rewritten = "本周完成接口联调与文档更新，已通知同事。"
-
+private struct HistoryDemo: View {
   var body: some View {
-    ZStack(alignment: .topTrailing) {
-      MockEditor(app: "Pages") {
-        if phase >= 3 {
-          Text(rewritten)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
-            .background(
-              RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(OnboardingInk.highlight))
-            .font(.system(size: 16))
-            .foregroundStyle(OnboardingInk.ink)
-            .lineSpacing(5)
-        } else {
-          Text(
-            highlighted(
-              original, original,
-              color: phase >= 1 ? OnboardingInk.highlight : .clear)
-          )
-          .font(.system(size: 16))
-          .foregroundStyle(OnboardingInk.ink)
-          .lineSpacing(5)
-        }
-        if phase == 2 {
-          CommandBubble(text: "更短、更直接")
-            .padding(.top, 6)
-            .transition(.opacity.combined(with: .offset(y: 6)))
-        }
+    VStack(spacing: 16) {
+      HStack(spacing: 14) {
+        ExamplePanel(icon: "clock", label: "识别历史 · 成稿", text: "我用雨记写了一封邮件。", highlight: "雨记")
+        Image(systemName: "arrow.right").foregroundStyle(OnboardingInk.green)
+        ExamplePanel(icon: "pencil", label: "纠正文字", text: "我用语记写了一封邮件。",
+          emphasized: true, highlight: "语记")
       }
-      Group {
-        if let shortcut {
-          KeyHint(keys: shortcut.keyTitles, active: phase == 1)
-        } else {
-          Text("未设置快捷键")
-            .font(.system(size: 11))
-            .foregroundStyle(OnboardingInk.inkSoft)
-        }
-      }
-        .padding(.top, 18)
-        .padding(.trailing, 18)
-    }
-    .task { await loop() }
-  }
-
-  @MainActor private func loop() async {
-    while !Task.isCancelled {
-      phase = 0
-      guard await onboardingPause(1.0) else { return }
-      withAnimation(.easeOut(duration: 0.3)) { phase = 1 }
-      guard await onboardingPause(1.2) else { return }
-      withAnimation(.easeOut(duration: 0.3)) { phase = 2 }
-      guard await onboardingPause(1.2) else { return }
-      withAnimation(.easeInOut(duration: 0.35)) { phase = 3 }
-      guard await onboardingPause(2.8) else { return }
+      Label("把「语记」加入个人词典，听写时就能参考这个写法。", systemImage: "book")
+        .foregroundStyle(OnboardingInk.green)
+        .font(.system(size: 14, weight: .medium))
+      demoNote("文件任务也在识别历史里。打开「结果审计」，可以查看语记检查了哪些内容。")
     }
   }
 }
 
-private struct DictionaryDemo: View {
-  @State private var phase = 0
-  private let spoken = "帮我把雨记的引导再看一遍。"
-  private var written: String { spoken.replacingOccurrences(of: "雨记", with: "语记") }
+private struct ExamplePanel: View {
+  let icon: String
+  let label: String
+  let text: String
+  var emphasized = false
+  var highlight: String? = nil
 
   var body: some View {
-    HStack(spacing: 16) {
-      MockEditor(app: "邮件") {
-        if phase >= 2 {
-          Text(highlighted(written, "语记", color: OnboardingInk.highlight))
-            .font(.system(size: 16))
-            .foregroundStyle(OnboardingInk.ink)
-        } else {
-          Text(
-            highlighted(
-              spoken, "雨记",
-              color: phase >= 1 ? OnboardingInk.warn : .clear))
-            .font(.system(size: 16))
-            .foregroundStyle(OnboardingInk.ink)
-        }
-      }
-      lexicon
+    VStack(alignment: .leading, spacing: 10) {
+      Label(label, systemImage: icon)
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(emphasized ? OnboardingInk.green : OnboardingInk.inkSoft)
+      Text(highlight.map { highlighted(text, $0, color: emphasized ? OnboardingInk.highlight : OnboardingInk.warn) }
+        ?? AttributedString(text))
+        .font(.system(size: 16))
+        .lineSpacing(4)
+        .foregroundStyle(OnboardingInk.ink)
     }
-    .task { await loop() }
+    .padding(16)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    .background(emphasized ? OnboardingInk.green.opacity(0.08) : OnboardingInk.panel,
+      in: RoundedRectangle(cornerRadius: 16))
   }
+}
 
-  private var lexicon: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Text("个人词典")
-        .font(.system(size: 11, weight: .semibold))
-        .foregroundStyle(OnboardingInk.inkFaint)
-      if phase >= 2 {
-        chip("语记", fresh: true)
-          .transition(.opacity.combined(with: .offset(y: 8)))
-      }
-      Spacer(minLength: 0)
-    }
-    .padding(18)
-    .frame(width: 196, alignment: .leading)
-    .frame(maxHeight: .infinity, alignment: .top)
-    .background(
-      RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .fill(OnboardingInk.panel))
-    .overlay(
-      RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .strokeBorder(OnboardingInk.panelEdge, lineWidth: 1))
-  }
-
-  private func chip(_ word: String, fresh: Bool = false) -> some View {
-    Text(word)
-      .font(.system(size: 12, weight: .medium))
-      .foregroundStyle(fresh ? OnboardingInk.green : OnboardingInk.inkSoft)
-      .padding(.horizontal, 10)
-      .frame(height: 26)
-      .background(
-        Capsule(style: .continuous)
-          .fill(fresh ? OnboardingInk.green.opacity(0.12) : OnboardingInk.card))
-      .overlay(
-        Capsule(style: .continuous)
-          .strokeBorder(fresh ? OnboardingInk.green.opacity(0.25) : OnboardingInk.line, lineWidth: 1))
-      .frame(maxWidth: .infinity, alignment: .leading)
-  }
-
-  @MainActor private func loop() async {
-    while !Task.isCancelled {
-      phase = 0
-      guard await onboardingPause(1.0) else { return }
-      withAnimation(.easeOut(duration: 0.3)) { phase = 1 }
-      guard await onboardingPause(1.3) else { return }
-      withAnimation(.easeInOut(duration: 0.35)) { phase = 2 }
-      guard await onboardingPause(3.0) else { return }
-    }
-  }
+private func demoNote(_ text: String) -> some View {
+  Text(text)
+    .font(.system(size: 13))
+    .foregroundStyle(OnboardingInk.inkSoft)
+    .multilineTextAlignment(.center)
+    .lineSpacing(4)
+    .fixedSize(horizontal: false, vertical: true)
 }
 
 // MARK: - 权限与模型
@@ -602,20 +596,18 @@ private struct DictionaryDemo: View {
 private struct PermissionSetup: View {
   @ObservedObject var owner: VoiceApp
   let usesFn: Bool
-  @State private var mic = false
-  @State private var accessibility = false
 
   var body: some View {
     VStack(spacing: 12) {
       PermissionRow(
         icon: "mic.fill", title: "麦克风", caption: "把你说的话写下来",
-        granted: mic
+        granted: owner.microphoneAllowed
       ) { owner.allowMic() }
       PermissionRow(
-        icon: "accessibility", title: "辅助功能", caption: "把成稿写进光标处",
-        granted: accessibility
+        icon: "accessibility", title: "辅助功能", caption: "监听快捷键、读取选中文字，并把成稿写到光标处",
+        granted: owner.accessibilityAllowed
       ) { owner.allowAX() }
-      if mic && accessibility && !owner.permissionsReady {
+      if owner.microphoneAllowed && owner.accessibilityAllowed && !owner.permissionsReady {
         Text("快捷键监听未启动，请检查辅助功能权限。")
         Button("重新检查") { owner.checkPermissions() }
       }
@@ -624,8 +616,6 @@ private struct PermissionSetup: View {
     .task {
       while !Task.isCancelled {
         owner.checkPermissions()
-        mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        accessibility = AXIsProcessTrusted()
         do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
       }
     }
@@ -681,7 +671,6 @@ private struct PermissionRow: View {
 }
 
 private struct ModelSetup: View {
-  @ObservedObject var owner: VoiceApp
   @ObservedObject var settings: ModelSettings
   let ready: Bool
 
@@ -707,7 +696,7 @@ private struct ModelSetup: View {
     let downloaded = model.map { settings.isInstalled($0) } ?? false
     return VStack(alignment: .leading, spacing: 9) {
       HStack(spacing: 6) {
-        Text(role.title)
+        Text(role == .speech ? role.title : "文字整理、翻译与语音任务")
           .font(.system(size: 10, weight: .medium))
           .foregroundStyle(OnboardingInk.inkFaint)
         Spacer(minLength: 0)
@@ -730,12 +719,9 @@ private struct ModelSetup: View {
               }
             }
           } label: {
-            HStack(spacing: 3) {
-              Text("切换预设")
-              Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-            }
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(OnboardingInk.green)
+            Text("切换预设")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(OnboardingInk.green)
           }
           .menuStyle(.borderlessButton)
           .fixedSize()
@@ -832,38 +818,8 @@ private struct DemoStage<Content: View>: View {
       content
         .padding(20)
     }
-    .frame(height: 300)
+    .frame(height: 272)
     .shadow(color: Color.black.opacity(0.07), radius: 26, y: 14)
-  }
-}
-
-private struct MockEditor<Content: View>: View {
-  let app: String
-  let content: Content
-
-  init(app: String, @ViewBuilder content: () -> Content) {
-    self.app = app
-    self.content = content()
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      HStack(spacing: 6) {
-        Image(systemName: "square.and.pencil").font(.system(size: 9, weight: .semibold))
-        Text(app).font(.system(size: 10, weight: .medium))
-      }
-      .foregroundStyle(OnboardingInk.inkFaint)
-      content
-      Spacer(minLength: 0)
-    }
-    .padding(22)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .background(
-      RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .fill(OnboardingInk.panel))
-    .overlay(
-      RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .strokeBorder(OnboardingInk.panelEdge, lineWidth: 1))
   }
 }
 
@@ -923,30 +879,13 @@ private struct TwinSilkRibbonPreview: View {
   }
 }
 
-private struct Caret: View {
-  @State private var visible = true
-
-  var body: some View {
-    RoundedRectangle(cornerRadius: 1, style: .continuous)
-      .fill(OnboardingInk.green)
-      .frame(width: 2, height: 17)
-      .opacity(visible ? 1 : 0)
-      .onAppear {
-        withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
-          visible = false
-        }
-      }
-  }
-}
-
 private struct KeyHint: View {
   let keys: [String]
-  var active = false
 
   var body: some View {
     HStack(spacing: 5) {
       ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
-        KeyCap(key, active: active)
+        KeyCap(text: key)
       }
     }
   }
@@ -954,27 +893,20 @@ private struct KeyHint: View {
 
 private struct KeyCap: View {
   let text: String
-  var active = false
-
-  init(_ text: String, active: Bool = false) {
-    self.text = text
-    self.active = active
-  }
 
   var body: some View {
     Text(text)
       .font(.system(size: 11, weight: .semibold, design: .rounded))
-      .foregroundStyle(active ? OnboardingInk.onGreen : OnboardingInk.inkSoft)
+      .foregroundStyle(OnboardingInk.inkSoft)
       .padding(.horizontal, 9)
       .frame(height: 26)
       .background(
         RoundedRectangle(cornerRadius: 7, style: .continuous)
-          .fill(active ? OnboardingInk.green : OnboardingInk.card))
+          .fill(OnboardingInk.card))
       .overlay(
         RoundedRectangle(cornerRadius: 7, style: .continuous)
-          .strokeBorder(active ? Color.clear : OnboardingInk.line, lineWidth: 1))
-      .shadow(color: Color.black.opacity(active ? 0.10 : 0.06), radius: 2, y: 1)
-      .animation(.easeOut(duration: 0.2), value: active)
+          .strokeBorder(OnboardingInk.line, lineWidth: 1))
+      .shadow(color: Color.black.opacity(0.06), radius: 2, y: 1)
   }
 }
 
@@ -993,17 +925,22 @@ private struct ShortcutNote: View {
 }
 
 private struct CommandBubble: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let text: String
 
   var body: some View {
     HStack(spacing: 8) {
-      TwinSilkRibbonPreview(
-        primary: OnboardingInk.onGreen,
-        counter: OnboardingInk.onGreen.opacity(0.62),
-        width: 34,
-        height: 16
-      )
-      Text(text).font(.system(size: 12, weight: .medium))
+      if reduceMotion {
+        Image(systemName: "mic.fill")
+      } else {
+        TwinSilkRibbonPreview(
+          primary: OnboardingInk.onGreen,
+          counter: OnboardingInk.onGreen.opacity(0.62),
+          width: 34,
+          height: 16
+        )
+      }
+      Text(text).font(.system(size: 13, weight: .medium))
     }
     .foregroundStyle(OnboardingInk.onGreen)
     .padding(.horizontal, 12)
@@ -1070,13 +1007,6 @@ private struct OnboardingGhostButton: ButtonStyle {
 }
 
 // MARK: - 工具
-
-@MainActor private func onboardingPause(_ seconds: Double) async -> Bool {
-  do {
-    try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-    return !Task.isCancelled
-  } catch { return false }
-}
 
 private func highlighted(_ text: String, _ part: String, color: Color) -> AttributedString {
   var value = AttributedString(text)
