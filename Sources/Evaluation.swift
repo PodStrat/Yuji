@@ -438,17 +438,17 @@ enum PipelineCheck {
 
     try checkLocalModels(large: m17b, small: m06b, writer: m4b)
 
-    var mergedIDs = Set<String>()
     let merged = ModelLibrary.mergeCatalog(
-      existing: [m06b, m4b, custom], builtIn: [m17b, m06b, m4b], mergedIDs: &mergedIDs)
+      existing: [m06b, m4b, custom], builtIn: [m17b, m06b, m4b])
     try check(merged.changed, "Expected new 1.7B built-in model to be merged")
     try check(merged.entries.count == 4, "Expected 4 entries after merge")
     try check(merged.entries.contains { $0.id == m17b.id }, "Expected 1.7B entry added")
     try check(merged.entries.contains { $0.id == custom.id }, "Expected custom entry preserved")
 
     let afterRemoval = ModelLibrary.mergeCatalog(
-      existing: [m06b, m4b, custom], builtIn: [m17b, m06b, m4b], mergedIDs: &mergedIDs)
-    try check(!afterRemoval.changed, "Expected removed built-in model not to be re-added")
+      existing: [m06b, m4b, custom], builtIn: [m17b, m06b, m4b])
+    try check(afterRemoval.changed && afterRemoval.entries == merged.entries,
+      "A missing built-in entry must be restored regardless of earlier merges")
 
     let rec24 = ModelLibrary.recommendedDefault(
       for: .speech, in: [m17b, m06b], physicalBytes: 24 * 1024 * 1024 * 1024)
@@ -475,8 +475,7 @@ enum PipelineCheck {
 
     var renamedM4b = m4b
     renamedM4b.name = "My Custom 4B Label"
-    var backfillIDs = Set<String>()
-    let backfilled = ModelLibrary.mergeCatalog(existing: [m06b, renamedM4b], builtIn: catalog, mergedIDs: &backfillIDs)
+    let backfilled = ModelLibrary.mergeCatalog(existing: [m06b, renamedM4b], builtIn: catalog)
     try check(backfilled.changed, "Expected mergeCatalog to backfill metadata and add new presets")
     let preserved = backfilled.entries.first { $0.id == m4b.id }
     try check(preserved?.name == "My Custom 4B Label", "Expected user-customized name to be preserved")
@@ -485,6 +484,15 @@ enum PipelineCheck {
     let gib = 1024 * 1024 * 1024
     guard let mid = writerPresets.first(where: { $0.repository?.contains("Qwen3.5-9B") == true })
     else { throw VoiceError("Missing mid-tier Writer preset") }
+    let missing9B = catalog.filter { $0.id != mid.id } + [custom]
+    let recovered = ModelLibrary.mergeCatalog(existing: missing9B, builtIn: catalog)
+    let visible = ModelLibrary.visibleEntries(recovered.entries, installedIDs: [], selectedIDs: [])
+    try check(recovered.changed && Set(visible.filter { $0.role == .writer }.map(\.id)) == Set(writerPresets.map(\.id)),
+      "Both Writer presets must be visible without downloads or selections")
+    try check(visible.contains(custom), "Recovery must preserve the custom entry")
+    let repeated = ModelLibrary.mergeCatalog(existing: recovered.entries, builtIn: catalog)
+    try check(!repeated.changed && repeated.entries == recovered.entries,
+      "Repeating migration must not duplicate built-in presets")
     try check(ModelLibrary.memoryFit(for: mid, physicalBytes: 16 * gib) == .tight, "9B should be tight on 16 GB")
     try check(ModelLibrary.memoryFit(for: mid, physicalBytes: 24 * gib) == .recommended, "9B should fit a 24 GB machine")
     var retired = LibraryModel(name: "Old Writer", role: .writer,

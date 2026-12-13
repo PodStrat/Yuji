@@ -135,7 +135,6 @@ enum ModelLibrary {
   static let catalog = root.deletingLastPathComponent().appendingPathComponent("models.json")
   static let selection = root.deletingLastPathComponent().appendingPathComponent(
     "selected-models.json")
-  private static let mergedCatalogKey = "mergedCatalogModelIDs"
 
   // Match shipped revisions, not whole model families: other revisions and local
   // folders can still be added explicitly. Retired presets are never deleted.
@@ -371,11 +370,9 @@ enum ModelLibrary {
   }
 
   static func mergeCatalog(
-    existing: [LibraryModel], builtIn: [LibraryModel], mergedIDs: inout Set<String>
+    existing: [LibraryModel], builtIn: [LibraryModel]
   ) -> (entries: [LibraryModel], changed: Bool) {
-    if mergedIDs.isEmpty {
-      mergedIDs.formUnion(existing.map(\.id))
-    }
+    // Built-in presets describe what can be downloaded, not what was downloaded before.
     var result = existing
     var changed = false
     for model in builtIn {
@@ -394,11 +391,10 @@ enum ModelLibrary {
           result[index] = entry
           changed = true
         }
-      } else if !mergedIDs.contains(model.id) {
+      } else {
         result.append(model)
         changed = true
       }
-      mergedIDs.insert(model.id)
     }
     return (result, changed)
   }
@@ -413,21 +409,13 @@ enum ModelLibrary {
     if !FileManager.default.fileExists(atPath: catalog.path) {
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       try FileManager.default.copyItem(at: resource("ModelCatalog"), to: catalog)
-      if let builtIn = try? defaults() {
-        UserDefaults.standard.set(builtIn.map(\.id), forKey: mergedCatalogKey)
-      }
     }
     var entries = try JSONDecoder().decode([LibraryModel].self, from: Data(contentsOf: catalog))
     if let builtIn = try? defaults() {
-      var mergedIDs = Set(UserDefaults.standard.stringArray(forKey: mergedCatalogKey) ?? [])
-      let beforeCount = mergedIDs.count
-      let merged = mergeCatalog(existing: entries, builtIn: builtIn, mergedIDs: &mergedIDs)
+      let merged = mergeCatalog(existing: entries, builtIn: builtIn)
       if merged.changed {
         entries = merged.entries
         try writeCatalog(entries)
-      }
-      if merged.changed || mergedIDs.count != beforeCount {
-        UserDefaults.standard.set(Array(mergedIDs).sorted(), forKey: mergedCatalogKey)
       }
     }
     for entry in entries { try entry.validate() }
