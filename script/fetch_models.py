@@ -32,7 +32,9 @@ def fetch(model, folder, name, expected, verify):
     with tempfile.NamedTemporaryFile(dir=folder, delete=False) as file:
         partial = Path(file.name)
     try:
-        subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3",
+        subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
+                        "--connect-timeout", "30", "--retry", "3", "--retry-all-errors",
+                        "--retry-delay", "2", "--max-time", "300",
                         "--output", str(partial), url], check=True)
         if sha256(partial) != expected:
             raise RuntimeError(f"SHA-256 mismatch for {name} at {model['revision']}")

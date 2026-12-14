@@ -29,8 +29,9 @@ def download(cache, url, sha):
         return dest
     with tempfile.TemporaryDirectory(dir=cache) as scratch:
         tmp = Path(scratch) / "download"
-        subprocess.run(["curl", "-fLsS", "--proto", "=https", "--retry", "3", "--max-time", "300",
-                        "-o", str(tmp), url], check=True)
+        subprocess.run(["curl", "-fLsS", "--proto", "=https", "--connect-timeout", "30",
+                        "--retry", "3", "--retry-all-errors", "--retry-delay", "2",
+                        "--max-time", "300", "-o", str(tmp), url], check=True)
         if hashlib.sha256(tmp.read_bytes()).hexdigest() != sha:
             raise SystemExit(f"Incorrect SHA-256: {dest.name}")
         tmp.replace(dest)

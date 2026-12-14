@@ -59,7 +59,10 @@ jobs:
           test "$(uname -m)" = arm64
           xcodebuild -version
           if ! xcrun -sdk macosx metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
+            for attempt in 1 2; do
+              if xcodebuild -downloadComponent MetalToolchain; then break; fi
+              sleep 10
+            done
           fi
           xcrun -sdk macosx metal --version
       - name: Run automated regressions
@@ -69,6 +72,13 @@ jobs:
           YUJI_DEVELOPER_ID_P12: ${{ secrets.YUJI_DEVELOPER_ID_P12 }}
           YUJI_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.YUJI_DEVELOPER_ID_P12_PASSWORD }}
         run: ./script/prepare_release_signing.sh
+      - name: Cache Swift packages and bundled Python sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build-local/packages
+            .build-local/runtime-source
+          key: yuji-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Yuji.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'script/bundle_python.py', 'Support/OfficePackages.json') }}
       - name: Build the native Release app
         env:
           YUJI_USE_CHECKED_PROJECT: '1'

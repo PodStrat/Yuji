@@ -1,0 +1,54 @@
+name: Retry release on hosted runner starvation
+on:
+  workflow_run:
+    workflows: ["Build and stage macOS DMG"]
+    types: [completed]
+permissions:
+  actions: write
+concurrency:
+  group: retry-release-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+jobs:
+  retry-if-starved:
+    if: >-
+      github.repository_id == '1477411249' &&
+      (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Check whether job failed due to hosted runner acquisition
+        id: check
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          repo = os.environ["GH_REPO"]
+          run_id = os.environ["RUN_ID"]
+          attempt = os.environ["RUN_ATTEMPT"]
+          jobs = json.loads(subprocess.check_output([
+              "gh", "api", f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs"
+          ]))["jobs"]
+          starved = False
+          for job in jobs:
+              if job.get("conclusion") in ("cancelled", "failure") and not job.get("steps"):
+                  annotations = json.loads(subprocess.check_output([
+                      "gh", "api", f"repos/{repo}/check-runs/{job['id']}/annotations"
+                  ]))
+                  if any("not acquired by Runner of type hosted" in (a.get("message") or "") for a in annotations):
+                      starved = True
+                      break
+          print(f"starved={'true' if starved else 'false'}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"starved={'true' if starved else 'false'}\n")
+          PY
+      - name: Re-run starved release workflow
+        if: steps.check.outputs.starved == 'true'
+        run: |
+          sleep 30
+          gh api -X POST "repos/$GH_REPO/actions/runs/$RUN_ID/rerun"

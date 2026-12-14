@@ -8,8 +8,28 @@ output="$(cd "$output" && pwd)"
 work="$(mktemp -d "$output/.image.XXXXXX")"
 mountpoint="$work/mounted"
 mounted=0
+detach_dmg() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if hdiutil detach "$mountpoint" 2>/dev/null; then
+      mounted=0
+      return 0
+    fi
+    sleep 2
+  done
+  lsof +f -- "$mountpoint" 2>/dev/null || true
+  for attempt in 1 2 3; do
+    if hdiutil detach -force "$mountpoint" 2>/dev/null; then
+      mounted=0
+      return 0
+    fi
+    sleep 2
+  done
+  hdiutil detach -force "$mountpoint"
+  mounted=0
+}
 cleanup() {
-  if [[ "$mounted" == 1 ]]; then hdiutil detach "$mountpoint" -force >/dev/null || return; fi
+  if [[ "$mounted" == 1 ]]; then detach_dmg >/dev/null 2>&1 || return; fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -19,10 +39,19 @@ cp -cR "$app" "$work/payload/语记.app" 2>/dev/null || ditto "$app" "$work/payl
 ln -s /Applications "$work/payload/Applications"
 name=Yuji-arm64
 # ULMO uses LZMA and is supported by every macOS release Yuji targets.
-hdiutil create -fs HFS+ -volname '语记 Yuji' -srcfolder "$work/payload" -format ULMO \
-  "$work/assets/$name.dmg"
+created=0
+for attempt in 1 2 3; do
+  rm -f "$work/assets/$name.dmg"
+  if hdiutil create -fs HFS+ -volname '语记 Yuji' -srcfolder "$work/payload" -format ULMO \
+    "$work/assets/$name.dmg"; then
+    created=1
+    break
+  fi
+  sleep 3
+done
+[[ "$created" == 1 ]] || { echo "Failed to create $name.dmg" >&2; exit 1; }
 hdiutil verify "$work/assets/$name.dmg"
-hdiutil attach -nobrowse -readonly -mountpoint "$mountpoint" "$work/assets/$name.dmg"
+hdiutil attach -nobrowse -noautoopen -readonly -mountpoint "$mountpoint" "$work/assets/$name.dmg"
 mounted=1
 [[ "$(readlink "$mountpoint/Applications")" == /Applications ]]
 codesign --verify --deep --strict "$mountpoint/语记.app"
@@ -36,8 +65,7 @@ test -s "$resources/ModelCatalog.json"
 test -s "$resources/YujiModels.json"
 [[ -z "$(find "$resources" -name '*.safetensors' -print -quit)" ]]
 
-hdiutil detach "$mountpoint"
-mounted=0
+detach_dmg
 (
   cd "$work/assets"
   for file in "$name".*; do

@@ -13,14 +13,35 @@ printf '%s\n' "$YUJI_NOTARY_KEY" > "$work/AuthKey.p8"
 unset YUJI_NOTARY_KEY
 codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$app" "$work/Yuji.zip"
-xcrun notarytool submit "$work/Yuji.zip" --key "$work/AuthKey.p8" \
-  --key-id "$YUJI_NOTARY_KEY_ID" --issuer "$YUJI_NOTARY_ISSUER_ID" \
-  --wait --timeout 45m --output-format json > "$work/result.json"
-status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$work/result.json")"
+submitted=0
+for attempt in 1 2; do
+  if xcrun notarytool submit "$work/Yuji.zip" --key "$work/AuthKey.p8" \
+    --key-id "$YUJI_NOTARY_KEY_ID" --issuer "$YUJI_NOTARY_ISSUER_ID" \
+    --wait --timeout 45m --output-format json > "$work/result.json"; then
+    submitted=1
+    break
+  fi
+  sleep 10
+done
+[[ "$submitted" == 1 ]] || { echo "::error::notarytool submit failed after retries."; exit 1; }
+status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$work/result.json")"
 if [[ "$status" != Accepted ]]; then
+  submission_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$work/result.json" 2>/dev/null || true)"
+  if [[ -n "$submission_id" ]]; then
+    xcrun notarytool log "$submission_id" --key "$work/AuthKey.p8" \
+      --key-id "$YUJI_NOTARY_KEY_ID" --issuer "$YUJI_NOTARY_ISSUER_ID" || true
+  fi
   echo "::error::Apple notarization did not accept the app ($status)."
   exit 1
 fi
-xcrun stapler staple "$app"
+stapled=0
+for attempt in 1 2 3 4 5; do
+  if xcrun stapler staple "$app"; then
+    stapled=1
+    break
+  fi
+  sleep 5
+done
+[[ "$stapled" == 1 ]] || { echo "::error::stapler staple failed after retries."; exit 1; }
 xcrun stapler validate "$app"
 syspolicy_check distribution "$app"

@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix='yuji-update-') as tmp:
     if not tools:
         archive = temp / "sparkle.tar.xz"
         url = f"https://github.com/sparkle-project/Sparkle/releases/download/{sparkle_version}/Sparkle-{sparkle_version}.tar.xz"
-        subprocess.run(["curl","-fsSL","--retry","3","-o",str(archive),url],check=True)
+        subprocess.run(["curl","-fsSL","--connect-timeout","30","--retry","3","--retry-all-errors","--retry-delay","2","--max-time","300","-o",str(archive),url],check=True)
         if checksum(archive) != tools_sha:
             raise SystemExit("Sparkle tools checksum mismatch")
         subprocess.run(["tar","xJf",str(archive),"-C",tmp,"./bin/sign_update","./bin/generate_keys"],check=True)

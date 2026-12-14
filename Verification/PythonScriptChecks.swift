@@ -62,18 +62,20 @@ struct VoiceError: LocalizedError {
       from yuji_progress import progress
       def process(data):
           progress(1, 4)
-          time.sleep(0.15)
+          time.sleep(0.4)
           for done, total in [(1, 4), (1, 8), (-1, 3), (1, 0), (5, 4), ('3', 4), (3.0, 4), (True, 1)]:
               progress(done, total)
-          time.sleep(0.1)
+          time.sleep(0.2)
           progress(5, 8)
-          time.sleep(0.15)
+          time.sleep(0.4)
           progress(1, 1)
           return data
       """, instruction: "")
     stages.removeAll()
     let unchangedOutput = try await file.process(reporting) { stages.append($0) }
-    precondition(stages == [.copying, .processing, .reported(0.25), .reported(0.625), .reported(1), .auditing, .saving])
+    precondition(
+      stages == [.copying, .processing, .reported(0.25), .reported(0.625), .reported(1), .auditing, .saving],
+      "Unexpected stages: \(stages)")
     let returned = try Data(contentsOf: unchangedOutput.url)
     precondition(returned == bytes)
     let filtered = try PythonScript("""
