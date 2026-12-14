@@ -110,9 +110,13 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     if notification.object as? NSWindow === settingsWindow {
       paneAfterSheet = nil
       owner.keys.endEditing()
-      NSApp.setActivationPolicy(.accessory)
+      if !owner.isUpdateSessionActive {
+        NSApp.setActivationPolicy(.accessory)
+      }
     }
   }
+
+  var isSettingsVisible: Bool { settingsWindow?.isVisible == true }
 
   private func show(_ window: NSWindow) {
     // Keep Settings in the Dock and app switcher even while minimized or in the background.

@@ -80,6 +80,7 @@ enum VoicePracticeState: Equatable {
   @Published private(set) var voicePractice: VoicePracticeState = .idle
   static let voicePracticeSample = "把设计稿发给我，今天下班前要。"
   private var statusUpdateItem: NSMenuItem?
+  var isUpdateSessionActive = false
   var busy: Bool { modelSettings.running || selectionTask != nil || active != nil || working != nil }
   func applicationDidFinishLaunching(_ notification: Notification) {
     // Connecting the correction callback below creates the vocabulary database.
@@ -307,7 +308,11 @@ enum VoicePracticeState: Equatable {
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
     if sender.activationPolicy() == .regular {
-      ui.settings()
+      if isUpdateSessionActive && !ui.isSettingsVisible {
+        updates.focusIfInProgress()
+      } else {
+        ui.settings()
+      }
       return false
     }
     if !flag { ui.settings(ModelLibrary.ready ? .permissions : .models) }
