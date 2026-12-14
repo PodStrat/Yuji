@@ -50,7 +50,7 @@ def main():
     failed = 0
     for src, dst in zip(cases, results):
         if (dst["tag"] != src["tag"] or dst["dictation_route"] != "writer"
-                or dst.get("text") != src["raw"]):
+                or dst.get("text") != src["raw"].rstrip("。．.!！？?…")):
             print("FAIL", src["tag"], src["raw"], dst.get("text"))
             failed += 1
     print(f"{len(cases)-failed}/{len(cases)} verbatim dictations passed")

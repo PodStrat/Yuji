@@ -10,6 +10,7 @@ import Foundation
       ("把照片转成 PNG，再翻译内容", .blocked), ("翻成日语", .blocked),
       ("把这些照片剪裁一下", .classify), ("“把这些照片转成 PNG”", .blocked),
       ("不要修改尺寸，删除原件", .blocked), ("他说要把它转成 PNG", .blocked),
+      ("将图片长边缩小到 800 像素以内，输出小于 90 KB 的 JPG。", .operation),
     ]
     for (input, expected) in routeCases {
       precondition(FileVoiceIntent.route(input) == expected, input)

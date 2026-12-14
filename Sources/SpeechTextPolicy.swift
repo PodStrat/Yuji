@@ -89,7 +89,7 @@ enum FileVoiceIntent {
         options: .regularExpression) == nil else { return .blocked }
 
     // Leave unfamiliar or underspecified actions to the small classifier.
-    let strong = #"(?i)(?:转成|转换[为成]|转为|压成|另存为|保存为|输出(?:为)?|导出(?:为)?|convert(?:\s+(?:it|them|these|the files))?\s+(?:to|into)|save\s+as)\s*["'「“]?(?:png|jpe?g|webp|pdf|txt|csv|json|docx?|xlsx?|pptx?|heic|avif|gif|tiff?)\b|(?:压缩|压到|压至|compress)[^，。；;]{0,35}\d+(?:\.\d+)?\s*(?:[kmg]i?b|千字节|兆)\b"#
+    let strong = #"(?i)(?:转成|转换[为成]|转为|压成|另存为|保存(?:为|成)?|输出(?:为)?|导出(?:为)?|convert(?:\s+(?:it|them|these|the files))?\s+(?:to|into)|save\s+as)[^，。；;]{0,24}(?:png|jpe?g|webp|pdf|txt|csv|json|docx?|xlsx?|pptx?|heic|avif|gif|tiff?)\b|(?:压缩|压到|压至|compress)[^，。；;]{0,35}\d+(?:\.\d+)?\s*(?:[kmg]i?b|千字节|兆)\b"#
     if action.range(of: strong, options: .regularExpression) != nil { return .operation }
     if text != action && action.range(of: fileAction, options: .regularExpression) == nil {
       return .blocked
