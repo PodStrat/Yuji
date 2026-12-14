@@ -163,6 +163,10 @@ MainActor.assumeIsolated {
   let menu = NSMenu()
   let appMenu = NSMenu()
   menu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = appMenu
+  let settingsItem = appMenu.addItem(
+    withTitle: "设置…", action: #selector(VoiceApp.showSettings), keyEquivalent: ",")
+  settingsItem.target = delegate
+  appMenu.addItem(.separator())
   appMenu.addItem(withTitle: "退出语记", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
   let edit = NSMenu(title: "编辑")
   menu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = edit

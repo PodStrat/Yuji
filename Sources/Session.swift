@@ -196,8 +196,7 @@ enum VoicePracticeState: Equatable {
     menu.addItem(.separator())
     statusClipboardItem = item("剪贴板历史", #selector(menuClipboard))
     menu.addItem(.separator())
-    let settingsItem = item("设置…", #selector(showSettings))
-    settingsItem.keyEquivalent = ","
+    item("设置…", #selector(showSettings))
     statusUpdateItem = item("检查更新…", #selector(checkForUpdates))
     item("退出语记", #selector(quit))
     menu.autoenablesItems = false
@@ -257,39 +256,18 @@ enum VoicePracticeState: Equatable {
       else { nil }
     statusStateItem?.title = message ?? ""
     statusStateItem?.isHidden = message == nil
-    let labels = [
-      recording ? "完成录音" : "开始听写",
-      "中英互译",
-      "语音指令",
-      "剪贴板历史",
+    let rows: [StatusMenuLayout.Row] = [
+      .init(title: recording ? "完成录音" : "开始听写", shortcut: recording ? nil : bindings.dictate.menuTitle),
+      .init(title: "中英互译", shortcut: bindings.translate.menuTitle),
+      .init(title: "语音指令", shortcut: bindings.rewrite?.menuTitle),
+      .init(title: "剪贴板历史", shortcut: bindings.clipboard?.menuTitle),
     ]
-    let shortcuts = [
-      recording ? nil : bindings.dictate.menuTitle,
-      bindings.translate.menuTitle,
-      bindings.rewrite?.menuTitle,
-      bindings.clipboard?.menuTitle,
-    ]
-    let font = NSFont.menuFont(ofSize: 0)
-    let attributes: [NSAttributedString.Key: Any] = [.font: font]
-    let labelWidth = labels.map { ($0 as NSString).size(withAttributes: attributes).width }.max() ?? 0
-    let keysWidth = shortcuts.compactMap { $0 }.map {
-      ($0 as NSString).size(withAttributes: attributes).width
-    }.max() ?? 0
-    let style = NSMutableParagraphStyle()
-    style.tabStops = [NSTextTab(textAlignment: .right, location: labelWidth + keysWidth + 34)]
-    let items: [NSMenuItem?] = statusVoiceItems.map(Optional.some) + [statusClipboardItem]
-    for (index, item) in items.enumerated() {
-      guard let item else { continue }
-      item.title = labels[index]
-      if let shortcut = shortcuts[index], !shortcut.isEmpty {
-        item.attributedTitle = NSAttributedString(string: labels[index] + "\t" + shortcut,
-          attributes: [.font: font, .paragraphStyle: style])
-        item.toolTip = labels[index] + "：" + shortcut
-      } else {
-        item.attributedTitle = NSAttributedString(string: labels[index], attributes: attributes)
-        item.toolTip = nil
-      }
-    }
+    let plainTitles = [message, "设置…", "检查更新…", "退出语记"].compactMap { $0 }
+    StatusMenuLayout.apply(
+      rows: rows,
+      to: statusVoiceItems.map(Optional.some) + [statusClipboardItem],
+      plainTitles: plainTitles
+    )
     statusVoiceItems[0].isEnabled = (recording || canStart) && !updates.relaunching
     for item in statusVoiceItems.dropFirst() { item.isEnabled = canStart }
     statusClipboardItem?.isEnabled = !updates.relaunching
