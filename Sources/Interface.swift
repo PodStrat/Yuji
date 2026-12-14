@@ -123,6 +123,28 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
   }
+
+  func ensureSettingsWindowForBenchmark() -> NSWindow {
+    if let settingsWindow { return settingsWindow }
+    let size = NSSize(width: 860, height: 550)
+    let window = NSWindow(
+      contentRect: NSRect(origin: .zero, size: size),
+      styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+    window.title = "设置"
+    window.isReleasedWhenClosed = false
+    let content = NSHostingView(
+      rootView: SettingsView(owner: owner, selection: settingsSelection))
+    content.sizingOptions = []
+    window.contentView = content
+    window.center()
+    window.delegate = self
+    settingsWindow = window
+    return window
+  }
+
+  func setSettingsPaneForBenchmark(_ pane: SettingsPane) {
+    settingsSelection.pane = pane
+  }
 }
 
 private struct SettingsView: View {
@@ -167,7 +189,7 @@ private struct SettingsView: View {
       )
     case .models:
       ModelSettingsView(settings: owner.modelSettings, owner: owner)
-        .onAppear { owner.modelSettings.reload() }
+        .onAppear { owner.modelSettings.ensureLoaded() }
     case .shortcuts:
       ShortcutSettings(keys: owner.keys, owner: owner)
     case .dictionary:

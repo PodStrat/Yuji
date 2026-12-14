@@ -510,6 +510,64 @@ struct EditTarget {
     if expectedCaret.location > (currentInitial as NSString).length { return true }
     return isChromium && allowInBoundsAdvance && added > 1 && range.length != added
   }
+  nonisolated static func capturePrecedingText(pid: pid_t, appID: String) -> String {
+    guard AXIsProcessTrusted(), pid != ProcessInfo.processInfo.processIdentifier else {
+      return ""
+    }
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, 0.15)
+    var focus: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &focus) == .success,
+      let focus, CFGetTypeID(focus) == AXUIElementGetTypeID()
+    else { return "" }
+    var e = focus as! AXUIElement
+    if appID == "com.openai.codex", let editor = elementAttr(e, "AXEditableAncestor"),
+      (attr(editor, "AXDOMClassList") as? [String])?.contains("ProseMirror") == true
+    {
+      e = editor
+    }
+    let composer =
+      appID == "com.openai.codex"
+      && (attr(e, "AXDOMClassList") as? [String])?.contains("ProseMirror") == true
+    let role = attr(e, kAXRoleAttribute) as? String ?? ""
+    guard attr(e, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
+      attr(e, kAXEnabledAttribute) as? Bool != false, attr(e, "AXEditable") as? Bool != false,
+      attr(e, "AXReadOnly") as? Bool != true,
+      !["AXButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXList", "AXTable",
+        "AXOutline", "AXRow", "AXStaticText", "AXLink", "AXMenuItem"].contains(role)
+    else { return "" }
+    let chromiumNode = attr(e, "ChromeAXNodeId")
+    guard let caret = selection(e), caret.location > 0 else { return "" }
+    if !composer, ["AXTextArea", "AXTextField", "AXComboBox"].contains(role),
+      isSettable(e, kAXValueAttribute) == false,
+      chromiumNode != nil || isSettable(e, kAXSelectedTextAttribute) == false
+    {
+      return ""
+    }
+    if composer, caret == NSRange(location: 0, length: 0),
+      let children = attr(e, kAXChildrenAttribute) as? [AXUIElement], children.count == 1,
+      (attr(children[0], "AXDOMClassList") as? [String])?.contains("placeholder") == true
+    {
+      return ""
+    }
+    let start = max(0, caret.location - 160)
+    let len = caret.location - start
+    var cfRange = CFRange(location: start, length: len)
+    if let axRange = AXValueCreate(.cfRange, &cfRange) {
+      var slice: CFTypeRef?
+      if AXUIElementCopyParameterizedAttributeValue(
+        e, kAXStringForRangeParameterizedAttribute as CFString, axRange, &slice) == .success,
+        let sliceText = slice as? String
+      {
+        return sliceText
+      }
+    }
+    guard let value = attr(e, kAXValueAttribute) as? String,
+      caret.location <= (value as NSString).length
+    else { return "" }
+    return (value as NSString).substring(with: NSRange(location: start, length: len))
+  }
+
   var precedingText: String {
     guard let initial, let pos = range?.location, pos <= (initial as NSString).length else {
       return ""

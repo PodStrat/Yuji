@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @MainActor final class ModelSettings: ObservableObject {
@@ -27,47 +28,53 @@ import SwiftUI
   private var defaultModels: [LibraryModel] = []
   private let installer = ModelInstaller()
   private var job: Task<Void, Never>?
+  private var cacheSink: AnyCancellable?
+
+  init() {
+    cacheSink = ModelStorageCache.shared.$snapshot
+      .compactMap { $0 }
+      .sink { [weak self] snap in
+        self?.applySnapshot(snap)
+      }
+  }
+
+  func ensureLoaded() {
+    guard !running else { return }
+    if let snap = ModelStorageCache.shared.snapshot {
+      applySnapshot(snap)
+    }
+    ModelStorageCache.shared.ensureLoaded(force: false)
+  }
 
   func reload() {
     guard !running else { return }
-    do {
-      defaultModels = try ModelLibrary.defaults()
-      let catalog = ModelLibrary.settingsCatalog(builtIn: defaultModels)
-      allEntries = catalog.entries
-      refreshInstallations()
-      for role in ModelRole.allCases {
-        let group = entries.filter { $0.role == role }
-        let ids = [
-          choices[role],
-          ModelLibrary.selectedID(role),
-          activeIDs[role],
-          ModelLibrary.recommendedDefault(for: role, in: entries)?.id,
-        ]
-        choices[role] =
-          ids.compactMap { $0 }.first { id in group.contains { $0.id == id } } ?? group.first?.id
-      }
-      catalogError = catalog.warning
-    } catch {
-      defaultModels = []
-      allEntries = []
-      refreshInstallations()
-      catalogError = "无法读取模型清单。\n" + error.localizedDescription
+    ModelStorageCache.shared.ensureLoaded(force: true)
+  }
+
+  private func applySnapshot(_ snap: ModelStorageSnapshot) {
+    guard !running else { return }
+    defaultModels = snap.defaultModels
+    allEntries = snap.allEntries
+    localModels = snap.localModels
+    storageSummary = snap.storageSummary
+    entries = snap.visibleEntries
+    activeIDs = snap.activeIDs
+    catalogError = snap.catalogError
+    for role in ModelRole.allCases {
+      let group = entries.filter { $0.role == role }
+      let ids = [
+        choices[role],
+        snap.selected[role],
+        activeIDs[role],
+        ModelLibrary.recommendedDefault(for: role, in: entries)?.id,
+      ]
+      choices[role] =
+        ids.compactMap { $0 }.first { id in group.contains { $0.id == id } } ?? group.first?.id
     }
   }
 
   private func refreshInstallations() {
-    var selected: [ModelRole: String] = [:]
-    for role in ModelRole.allCases { selected[role] = ModelLibrary.selectedID(role) }
-    localModels = ModelLibrary.localModels(
-      entries: allEntries, defaults: defaultModels, selected: selected)
-    storageSummary = ModelLibrary.storageSummary(
-      entries: allEntries, defaults: defaultModels, selected: selected)
-    entries = ModelLibrary.visibleEntries(allEntries, installedIDs: Set(localModels.map(\.id)),
-      selectedIDs: Set(selected.values))
-    activeIDs = [:]
-    for local in localModels {
-      if let role = local.activeRole { activeIDs[role] = local.id }
-    }
+    ModelStorageCache.shared.ensureLoaded(force: true)
   }
 
   var writerPresets: [LibraryModel] {
@@ -171,10 +178,10 @@ import SwiftUI
     job = Task {
       defer {
         recovery.close()
-        refreshInstallations()
         operation = nil
         progress = nil
         job = nil
+        refreshInstallations()
         owner.updates.resumeIfIdle()
       }
       do {
@@ -241,7 +248,9 @@ import SwiftUI
       await owner.prepareForModelRemoval(role: local.roleHint)
       let result: String
       do {
-        let freed = try ModelLibrary.removeLocal(local, deleteFromCatalog: deleteFromCatalog)
+        let freed = try await Task.detached(priority: .userInitiated) {
+          try ModelLibrary.removeLocal(local, deleteFromCatalog: deleteFromCatalog)
+        }.value
         if let role = local.roleHint, choices[role] == local.id { choices[role] = nil }
         let freedText = freed > 0
           ? "，已释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))"
@@ -255,7 +264,8 @@ import SwiftUI
       operation = nil
       progress = nil
       job = nil
-      reload()
+      let snap = await ModelStorageCache.shared.refreshNow(force: true)
+      applySnapshot(snap)
       operationMessage = result
       owner.modelsDidChange()
       owner.updates.resumeIfIdle()
@@ -276,8 +286,10 @@ import SwiftUI
     job = Task {
       let result: String
       do {
-        let freed = try ModelLibrary.cleanupUnusedCache(
-          entries: currentEntries, defaults: currentDefaults, selected: selected)
+        let freed = try await Task.detached(priority: .userInitiated) {
+          try ModelLibrary.cleanupUnusedCache(
+            entries: currentEntries, defaults: currentDefaults, selected: selected)
+        }.value
         if freed > 0 {
           result = "已清理未使用的下载缓存与残留，释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))。"
         } else {
@@ -289,7 +301,8 @@ import SwiftUI
       operation = nil
       progress = nil
       job = nil
-      reload()
+      let snap = await ModelStorageCache.shared.refreshNow(force: true)
+      applySnapshot(snap)
       operationMessage = result
       owner.updates.resumeIfIdle()
     }
@@ -306,8 +319,10 @@ import SwiftUI
       await owner.prepareForModelRemoval()
       let result: String
       do {
-        let models = try ModelLibrary.entries()
-        let freed = try ModelLibrary.clearDownloadedModels(models)
+        let freed = try await Task.detached(priority: .userInitiated) {
+          let models = try ModelLibrary.entries()
+          return try ModelLibrary.clearDownloadedModels(models)
+        }.value
         let freedText = freed > 0
           ? "，共释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))"
           : ""
@@ -318,7 +333,8 @@ import SwiftUI
       operation = nil
       progress = nil
       job = nil
-      reload()
+      let snap = await ModelStorageCache.shared.refreshNow(force: true)
+      applySnapshot(snap)
       operationMessage = result
       owner.modelsDidChange()
       owner.updates.resumeIfIdle()

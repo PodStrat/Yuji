@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import MLX
 import MLXLLM
@@ -31,19 +32,36 @@ actor SpeechEngine {
   private var loadedDirectory: URL?
   private var loaded: Qwen3ASRModel?
   init(evaluationDirectory: URL? = nil) { self.evaluationDirectory = evaluationDirectory }
-
+  private var warmedDirectory: URL?
   private func model() async throws -> Qwen3ASRModel {
     let directory = evaluationDirectory ?? ModelLibrary.directory(.speech)
     if loadedDirectory == directory, let loaded { return loaded }
     let calibrated = directory.resolvingSymlinksInPath().lastPathComponent == Self.calibratedModelID
-    let model = try await Qwen3ASRModel.fromModelDirectory(directory, useCalibratedDecoder: calibrated)
+    let model: Qwen3ASRModel
+    do {
+      model = try await Qwen3ASRModel.fromModelDirectory(directory, useCalibratedDecoder: calibrated)
+    } catch {
+      if !ModelLibrary.installed(directory) {
+        Task { @MainActor in ModelStorageCache.shared.invalidateAndRefresh() }
+      }
+      throw error
+    }
     loadedDirectory = directory
     loaded = model
     return model
   }
   func warm() async throws {
     try await MLXExecutor.shared.run {
-      _ = try await self.model()
+      try await self.performWarm()
+    }
+  }
+  private func performWarm() async throws {
+    let m = try await self.model()
+    if warmedDirectory != loadedDirectory {
+      try Task.checkCancellation()
+      _ = try m.generateSingleChunk(
+        audio: MLXArray.zeros([8000]), maxTokens: 2, context: "")
+      warmedDirectory = loadedDirectory
     }
   }
   func releaseModels() async {
@@ -55,10 +73,26 @@ actor SpeechEngine {
     Stream.defaultStream.synchronize()
     loaded = nil
     loadedDirectory = nil
+    warmedDirectory = nil
     Memory.clearCache()
   }
   func read(_ audio: [Float], terms: [String]) async throws -> Transcript {
     try await recognize(audio, terms: terms).transcript
+  }
+
+  private final class SpeechRejectionFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rejected = false
+    func markRejected() {
+      lock.lock()
+      rejected = true
+      lock.unlock()
+    }
+    var isRejected: Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return rejected
+    }
   }
 
   struct Recognition: Sendable {
@@ -69,24 +103,390 @@ actor SpeechEngine {
 
   func recognize(_ audio: [Float], terms: [String]) async throws -> Recognition {
     let start = now()
-    guard try await SpeechActivity.containsSpeech(in: audio) else {
+    guard audio.count >= 1600, vDSP.maximumMagnitude(audio) > 0.003 else {
       return Recognition(transcript: Transcript(text: "", language: ""), classifiedAsSpeech: false,
         classifierSeconds: now() - start, queueSeconds: 0, decoderSeconds: 0)
     }
-    let classified = now()
-    return try await MLXExecutor.shared.run {
+
+    let rejection = SpeechRejectionFlag()
+    let speechTask = Task.detached(priority: .userInitiated) { () throws -> (hasSpeech: Bool, seconds: Double) in
+      let t0 = now()
+      let ok = try await SpeechActivity.containsSpeech(in: audio)
+      if !ok { rejection.markRejected() }
+      return (ok, now() - t0)
+    }
+    defer { speechTask.cancel() }
+
+    let contextText = terms.joined(separator: "、")
+    let decoded = try await MLXExecutor.shared.run {
       let acquired = now()
       let m = try await self.model()
       let output = try m.generateSingleChunk(
-        audio: MLXArray(audio), maxTokens: max(40, Int(Double(audio.count) / 16000 * 12) + 24),
-        context: terms.joined(separator: "、"))
-      let language = output.language?.lowercased() ?? ""
-      let transcript = Transcript(
-        text: output.text.trimmingCharacters(in: .whitespacesAndNewlines),
-        language: language.contains("english") ? "en" : language.contains("chinese") ? "zh" : language
-      )
-      return Recognition(transcript: transcript, classifiedAsSpeech: true, classifierSeconds: classified - start,
-        queueSeconds: acquired - classified, decoderSeconds: now() - acquired)
+        audio: MLXArray(audio),
+        maxTokens: max(40, Int(Double(audio.count) / 16000 * 12) + 24),
+        context: contextText,
+        shouldContinue: { !rejection.isRejected })
+      let finished = now()
+      return (output: output, queue: acquired - start, decoder: finished - acquired)
+    }
+
+    let verdict = try await speechTask.value
+    guard verdict.hasSpeech else {
+      return Recognition(transcript: Transcript(text: "", language: ""), classifiedAsSpeech: false,
+        classifierSeconds: verdict.seconds, queueSeconds: 0, decoderSeconds: 0)
+    }
+
+    let language = decoded.output.language?.lowercased() ?? ""
+    let transcript = Transcript(
+      text: decoded.output.text.trimmingCharacters(in: .whitespacesAndNewlines),
+      language: language.contains("english") ? "en" : language.contains("chinese") ? "zh" : language
+    )
+    return Recognition(
+      transcript: transcript, classifiedAsSpeech: true,
+      classifierSeconds: verdict.seconds,
+      queueSeconds: max(0, decoded.queue),
+      decoderSeconds: decoded.decoder)
+  }
+}
+
+private struct PromptLookupTokenIterator: TokenIteratorProtocol {
+  private struct Proposal {
+    let tokens: [Int]
+    let matchStart: Int
+  }
+
+  private struct DeferredReplay {
+    let savedMamba: [(index: Int, conv: MLXArray?, rec: MLXArray?, offset: Int)]
+    let savedKVOffsets: [(index: Int, offset: Int)]
+    let savedState: LMOutput.State?
+    let replayTokens: [Int]
+  }
+
+  let maxTokens: Int?
+  private(set) var tokenCount: Int = 0
+  private(set) var promptPrefillTime: TimeInterval = 0
+  private(set) var state: LMOutput.State?
+
+  private let model: any LanguageModel
+  private let cache: [KVCache]
+  private let hasMamba: Bool
+  private let eosTokenIds: Set<Int>
+  private let sourceTokens: [Int]
+  private let bigramIndex: [UInt64: [Int]]
+  private let trigramIndex: [UInt64: [Int]]
+
+  private var pendingTokens: [Int] = []
+  private var pendingIndex: Int = 0
+  private var emittedHistory: [Int] = []
+  private var sourceCursor: Int = 0
+  private var lastRoundAccepted: Int = 0
+  private var consecutiveZeroAccepts: Int = 0
+  private var pauseSteps: Int = 0
+  private var adaptiveK: Int
+  private let maxK: Int = 16
+  private let growStep: Int = 4
+  private var deferredReplay: DeferredReplay?
+
+  private static func key2(_ a: Int, _ b: Int) -> UInt64 {
+    (UInt64(UInt32(bitPattern: Int32(a))) << 32) | UInt64(UInt32(bitPattern: Int32(b)))
+  }
+
+  private static func key3(_ a: Int, _ b: Int, _ c: Int) -> UInt64 {
+    var h: UInt64 = 14695981039346656037
+    for v in [a, b, c] {
+      h ^= UInt64(UInt32(bitPattern: Int32(v)))
+      h &*= 1099511628211
+    }
+    return h
+  }
+
+  init(
+    input: LMInput,
+    model: any LanguageModel,
+    cache: [KVCache],
+    parameters: GenerateParameters,
+    tokenizer: Tokenizer,
+    sourceTokens: [Int]
+  ) throws {
+    self.model = model
+    self.cache = cache
+    self.maxTokens = parameters.maxTokens
+    self.hasMamba = cache.contains { $0 is MambaCache }
+    self.adaptiveK = self.hasMamba ? 8 : 6
+    self.sourceTokens = sourceTokens
+
+    var eosSet = Set<Int>()
+    if let eosId = tokenizer.eosTokenId { eosSet.insert(eosId) }
+    for id in [151645, 151643, 248044, 248046] {
+      eosSet.insert(id)
+    }
+    self.eosTokenIds = eosSet
+
+    var bIndex: [UInt64: [Int]] = [:]
+    var tIndex: [UInt64: [Int]] = [:]
+    if sourceTokens.count >= 2 {
+      bIndex.reserveCapacity(sourceTokens.count)
+      for i in 0..<(sourceTokens.count - 1) {
+        bIndex[Self.key2(sourceTokens[i], sourceTokens[i + 1]), default: []].append(i)
+      }
+    }
+    if sourceTokens.count >= 3 {
+      tIndex.reserveCapacity(sourceTokens.count)
+      for i in 0..<(sourceTokens.count - 2) {
+        tIndex[Self.key3(sourceTokens[i], sourceTokens[i + 1], sourceTokens[i + 2]), default: []].append(i)
+      }
+    }
+    self.bigramIndex = bIndex
+    self.trigramIndex = tIndex
+
+    let t0 = now()
+    let prep = try model.prepare(input, cache: cache, state: nil, prefill: parameters.prefill)
+    let firstToken: Int
+    switch prep {
+    case .tokens(let remaining):
+      let out = model.nextTokenLogits(remaining[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: nil)
+      self.state = out.state
+      firstToken = out.logits[0..., -1, 0...].argMax(axis: -1).item(Int.self)
+    case .logits(let result):
+      self.state = result.state
+      firstToken = result.logits[0..., -1, 0...].argMax(axis: -1).item(Int.self)
+    }
+    self.promptPrefillTime = now() - t0
+    self.pendingTokens = [firstToken]
+  }
+
+  private func selectPosition(from positions: [Int], matchLen: Int) -> Int? {
+    let minMatchEnd = matchLen
+    let windowEnd = Swift.min(sourceTokens.count, sourceCursor + 256)
+    if let local = positions.first(where: { $0 >= sourceCursor && ($0 + minMatchEnd) < windowEnd }) {
+      return local
+    }
+    if let forward = positions.first(where: { $0 >= sourceCursor }) {
+      return forward
+    }
+    return positions.last
+  }
+
+  private mutating func proposeDraft(maxDraft: Int) -> Proposal? {
+    guard maxDraft >= 2, sourceTokens.count >= 6 else { return nil }
+    if pauseSteps > 0 {
+      pauseSteps -= 1
+      return nil
+    }
+
+    let histCount = emittedHistory.count
+    // Priority 1a: 4-gram match using trigram index
+    if histCount >= 4 {
+      let a = emittedHistory[histCount - 4]
+      let b = emittedHistory[histCount - 3]
+      let c = emittedHistory[histCount - 2]
+      let d = emittedHistory[histCount - 1]
+      if let candidates = trigramIndex[Self.key3(a, b, c)] {
+        let filtered = candidates.filter { ($0 + 3) < sourceTokens.count && sourceTokens[$0 + 3] == d }
+        if let start = selectPosition(from: filtered, matchLen: 4) {
+          let matchEnd = start + 4
+          let end = Swift.min(sourceTokens.count, matchEnd + maxDraft)
+          if end - matchEnd >= 2 {
+            return Proposal(tokens: Array(sourceTokens[matchEnd..<end]), matchStart: matchEnd)
+          }
+        }
+      }
+    }
+
+    // Priority 1b: 3-gram match
+    if histCount >= 3 {
+      let a = emittedHistory[histCount - 3]
+      let b = emittedHistory[histCount - 2]
+      let c = emittedHistory[histCount - 1]
+      if let candidates = trigramIndex[Self.key3(a, b, c)],
+         let start = selectPosition(from: candidates, matchLen: 3)
+      {
+        let matchEnd = start + 3
+        let end = Swift.min(sourceTokens.count, matchEnd + maxDraft)
+        if end - matchEnd >= 2 {
+          return Proposal(tokens: Array(sourceTokens[matchEnd..<end]), matchStart: matchEnd)
+        }
+      }
+    }
+
+    // Priority 1c: 2-gram match
+    if histCount >= 2 {
+      let a = emittedHistory[histCount - 2]
+      let b = emittedHistory[histCount - 1]
+      if let candidates = bigramIndex[Self.key2(a, b)],
+         let start = selectPosition(from: candidates, matchLen: 2)
+      {
+        let matchEnd = start + 2
+        let end = Swift.min(sourceTokens.count, matchEnd + maxDraft)
+        if end - matchEnd >= 2 {
+          return Proposal(tokens: Array(sourceTokens[matchEnd..<end]), matchStart: matchEnd)
+        }
+      }
+    }
+
+    // Priority 2: start-of-source anchor on first emitted token
+    if histCount == 1, emittedHistory[0] == sourceTokens[0] {
+      let end = Swift.min(sourceTokens.count, 1 + maxDraft)
+      if end - 1 >= 2 {
+        return Proposal(tokens: Array(sourceTokens[1..<end]), matchStart: 1)
+      }
+    }
+
+    // Priority 3: active verbatim streak continuation
+    if lastRoundAccepted >= 2,
+       sourceCursor < sourceTokens.count,
+       let lastTok = emittedHistory.last,
+       sourceTokens[sourceCursor] == lastTok
+    {
+      let matchEnd = sourceCursor + 1
+      let end = Swift.min(sourceTokens.count, matchEnd + maxDraft)
+      if end - matchEnd >= 2 {
+        return Proposal(tokens: Array(sourceTokens[matchEnd..<end]), matchStart: matchEnd)
+      }
+    }
+
+    return nil
+  }
+
+  private mutating func emit(_ tok: Int) -> Int {
+    tokenCount += 1
+    emittedHistory.append(tok)
+    return tok
+  }
+
+  mutating func next() -> Int? {
+    if let maxTokens, tokenCount >= maxTokens {
+      return nil
+    }
+    return autoreleasepool {
+      if pendingIndex < pendingTokens.count {
+        let tok = pendingTokens[pendingIndex]
+        pendingIndex += 1
+        return emit(tok)
+      }
+
+      guard let lastToken = emittedHistory.last else { return nil }
+
+      // Branch A: Deferred Mamba/KV replay if previous round had rejected tokens and generation did not stop at EOS.
+      if let replay = deferredReplay {
+        deferredReplay = nil
+        for item in replay.savedMamba {
+          if let mamba = cache[item.index] as? MambaCache {
+            mamba[0] = item.conv
+            mamba[1] = item.rec
+            mamba.offset = item.offset
+          }
+        }
+        for item in replay.savedKVOffsets {
+          let toTrim = cache[item.index].offset - item.offset
+          if toTrim > 0 {
+            _ = cache[item.index].trim(toTrim)
+          }
+        }
+        state = replay.savedState
+
+        let replayInput = replay.replayTokens + [lastToken]
+        let arr = MLXArray(replayInput.map(Int32.init)).expandedDimensions(axis: 0)
+        let out = model.nextTokenLogits(
+          LMInput.Text(tokens: arr), cache: cache.isEmpty ? nil : cache, state: state)
+        state = out.state
+        let nextTok = out.logits[0..., -1, 0...].argMax(axis: -1).item(Int.self)
+        return emit(nextTok)
+      }
+
+      // Branch B: Try Clean-Source draft verification.
+      let remaining = maxTokens.map { $0 - tokenCount } ?? Int.max
+      let kLimit = Swift.min(adaptiveK, remaining - 1)
+      if kLimit >= 2, let proposal = proposeDraft(maxDraft: kLimit) {
+        let K = proposal.tokens.count
+        var savedMamba: [(index: Int, conv: MLXArray?, rec: MLXArray?, offset: Int)] = []
+        var savedKVOffsets: [(index: Int, offset: Int)] = []
+        if hasMamba {
+          savedMamba.reserveCapacity(cache.count)
+          savedKVOffsets.reserveCapacity(cache.count)
+          for (i, c) in cache.enumerated() {
+            if let m = c as? MambaCache {
+              savedMamba.append((index: i, conv: m[0], rec: m[1], offset: m.offset))
+            } else {
+              savedKVOffsets.append((index: i, offset: c.offset))
+            }
+          }
+        } else {
+          savedKVOffsets.reserveCapacity(cache.count)
+          for (i, c) in cache.enumerated() {
+            savedKVOffsets.append((index: i, offset: c.offset))
+          }
+        }
+        let savedState = state
+
+        let block = [lastToken] + proposal.tokens
+        let blockArr = MLXArray(block.map(Int32.init)).expandedDimensions(axis: 0)
+        let out = model(
+          LMInput.Text(tokens: blockArr), cache: cache.isEmpty ? nil : cache, state: state)
+        let verified = out.logits[0].argMax(axis: -1).asArray(Int.self)
+
+        var accepted = 0
+        while accepted < K && verified[accepted] == proposal.tokens[accepted] {
+          accepted += 1
+        }
+        let bonus = verified[accepted]
+        var produced = Array(proposal.tokens[0..<accepted])
+        produced.append(bonus)
+
+        if accepted > 0 {
+          sourceCursor = proposal.matchStart + accepted
+        }
+
+        if accepted == K {
+          adaptiveK = Swift.min(maxK, adaptiveK + growStep)
+          consecutiveZeroAccepts = 0
+          lastRoundAccepted = accepted
+          state = out.state
+        } else {
+          lastRoundAccepted = accepted
+          if accepted == 0 {
+            consecutiveZeroAccepts += 1
+            adaptiveK = Swift.max(4, adaptiveK / 2)
+            if hasMamba && consecutiveZeroAccepts >= 3 {
+              pauseSteps = 2
+              consecutiveZeroAccepts = 0
+            }
+          } else {
+            consecutiveZeroAccepts = 0
+            adaptiveK = Swift.max(4, Swift.min(adaptiveK, accepted + 4))
+          }
+
+          if !hasMamba {
+            let trimCount = K - accepted
+            for item in savedKVOffsets {
+              let targetOffset = item.offset + 1 + accepted
+              let actualTrim = Swift.max(trimCount, cache[item.index].offset - targetOffset)
+              if actualTrim > 0 {
+                _ = cache[item.index].trim(actualTrim)
+              }
+            }
+            state = out.state
+          } else {
+            deferredReplay = DeferredReplay(
+              savedMamba: savedMamba,
+              savedKVOffsets: savedKVOffsets,
+              savedState: savedState,
+              replayTokens: [lastToken] + Array(proposal.tokens[0..<accepted]))
+          }
+        }
+
+        pendingTokens = produced
+        pendingIndex = 1
+        return emit(produced[0])
+      }
+
+      // Branch C: Single-token decode fallback (hits compiled Qwen35 decodeStep).
+      let tokenArr = MLXArray([Int32(lastToken)]).expandedDimensions(axis: 0)
+      let out = model.nextTokenLogits(
+        LMInput.Text(tokens: tokenArr), cache: cache.isEmpty ? nil : cache, state: state)
+      state = out.state
+      let nextTok = out.logits[0..., -1, 0...].argMax(axis: -1).item(Int.self)
+      return emit(nextTok)
     }
   }
 }
@@ -95,16 +495,31 @@ actor SpeechEngine {
 private final class WriterSystemPrefixes: @unchecked Sendable {
   private struct Seed {
     let ids: [Int32]
-    let states: [[MLXArray]]
+    let cache: [KVCache]
   }
   private weak var owner: ModelContainer?
   private var seeds: [String: Seed] = [:]
+  private var seedOrder: [String] = []
+  private let maxSeeds = 6
 
-  func respond(_ text: String, instructions: String, owner: ModelContainer, context: ModelContext,
-    parameters: GenerateParameters, reusePrefix: Bool, promptTokenLimit: Int? = nil) async throws -> String {
+  private func touchSeedOrder(_ key: String) {
+    seedOrder.removeAll { $0 == key }
+    seedOrder.append(key)
+    while seedOrder.count > maxSeeds {
+      let evict = seedOrder.removeFirst()
+      seeds.removeValue(forKey: evict)
+    }
+  }
+
+  func respond(
+    _ text: String, instructions: String, owner: ModelContainer, context: ModelContext,
+    parameters: GenerateParameters, reusePrefix: Bool, promptTokenLimit: Int? = nil,
+    draftSourceText: String? = nil
+  ) async throws -> String {
     if self.owner !== owner {
       self.owner = owner
       seeds.removeAll()
+      seedOrder.removeAll()
     }
     func input(_ user: String) async throws -> LMInput {
       try await context.processor.prepare(
@@ -117,10 +532,17 @@ private final class WriterSystemPrefixes: @unchecked Sendable {
       throw WriterGenerationError.promptTooLarge
     }
     var cache = try context.model.newCache(parameters: parameters)
-    guard reusePrefix,
-      context.model is Qwen3Model || context.model is Qwen3MoEModel || context.model is Qwen2Model,
-      cache.allSatisfy({ $0 is KVCacheSimple })
-    else { return try await generate(full, cache: cache, parameters: parameters, context: context) }
+    let supportsPrefixReuse = reusePrefix && (
+      context.model is Qwen35Model || context.model is Qwen35TextModel || context.model is Qwen35MoEModel
+        || context.model is Qwen3Model || context.model is Qwen3MoEModel || context.model is Qwen2Model
+    ) && cache.allSatisfy { $0 is KVCacheSimple || $0 is MambaCache }
+
+    if !supportsPrefixReuse {
+      return try await generate(
+        full, cache: cache, parameters: parameters, context: context,
+        draftSourceText: draftSourceText)
+    }
+
     if seeds[instructions] == nil {
       // Never seed from a user transcript. Refuse reuse unless the real input has the same token prefix.
       let a = try await input("AX").text.tokens.asArray(Int32.self)
@@ -128,32 +550,56 @@ private final class WriterSystemPrefixes: @unchecked Sendable {
       let ids = zip(a, b).prefix(while: ==).map(\.0)
       if !ids.isEmpty {
         let layers = try context.model.newCache(parameters: parameters)
-        _ = context.model(MLXArray(ids).expandedDimensions(axis: 0), cache: layers)
-        eval(layers)
-        let states = layers.map { $0.state.map { $0.contiguous() } }
-        eval(states.flatMap { $0 })
-        seeds[instructions] = Seed(ids: ids, states: states)
+        let prefixInput = LMInput.Text(tokens: MLXArray(ids).expandedDimensions(axis: 0))
+        _ = context.model.nextTokenLogits(prefixInput, cache: layers, state: nil)
+        eval(layers.flatMap { $0.innerState() })
+        seeds[instructions] = Seed(ids: ids, cache: layers)
+        touchSeedOrder(instructions)
       }
     }
     let prompt: LMInput
     if let seed = seeds[instructions], full.text.tokens.size > seed.ids.count,
-      full.text.tokens[..<seed.ids.count].asArray(Int32.self) == seed.ids {
-      for i in cache.indices { cache[i].state = seed.states[i] }
+      full.text.tokens[..<seed.ids.count].asArray(Int32.self) == seed.ids
+    {
+      touchSeedOrder(instructions)
+      cache = seed.cache.map { $0.copy() }
       prompt = LMInput(tokens: full.text.tokens[seed.ids.count...])
     } else {
       prompt = full
     }
-    return try await generate(prompt, cache: cache, parameters: parameters, context: context)
+    return try await generate(
+      prompt, cache: cache, parameters: parameters, context: context,
+      draftSourceText: draftSourceText)
   }
 
   // Keep the executor until the MLX producer has drained, even after cancellation.
-  private func generate(_ input: LMInput, cache: [KVCache], parameters: GenerateParameters,
-    context: ModelContext) async throws -> String {
+  private func generate(
+    _ input: LMInput, cache: [KVCache], parameters: GenerateParameters,
+    context: ModelContext, draftSourceText: String? = nil
+  ) async throws -> String {
     try Task.checkCancellation()
-    let iterator = try TokenIterator(input: input, model: context.model, cache: cache, parameters: parameters)
-    let (stream, producer) = MLXLMCommon.generateTask(
-      promptTokenCount: input.text.tokens.size, modelConfiguration: context.configuration,
-      tokenizer: context.tokenizer, iterator: iterator)
+    let usePLD =
+      ProcessInfo.processInfo.environment["YUJI_DISABLE_PLD"] != "1"
+      && parameters.temperature == 0
+      && cache.allSatisfy { $0.isTrimmable || $0 is MambaCache }
+    let stream: AsyncStream<Generation>
+    let producer: Task<Void, Never>
+    if usePLD, let draftSourceText,
+       case let sourceTokens = context.tokenizer.encode(text: draftSourceText, addSpecialTokens: false),
+       sourceTokens.count >= 6
+    {
+      let pldIterator = try PromptLookupTokenIterator(
+        input: input, model: context.model, cache: cache, parameters: parameters,
+        tokenizer: context.tokenizer, sourceTokens: sourceTokens)
+      (stream, producer) = MLXLMCommon.generateTask(
+        promptTokenCount: input.text.tokens.size, modelConfiguration: context.configuration,
+        tokenizer: context.tokenizer, iterator: pldIterator)
+    } else {
+      let iterator = try TokenIterator(input: input, model: context.model, cache: cache, parameters: parameters)
+      (stream, producer) = MLXLMCommon.generateTask(
+        promptTokenCount: input.text.tokens.size, modelConfiguration: context.configuration,
+        tokenizer: context.tokenizer, iterator: iterator)
+    }
     var response = WriterTextStream()
     for await part in stream {
       if let chunk = part.chunk { response.append(chunk) }
@@ -178,12 +624,20 @@ actor Writer {
   private var loadedDirectory: URL?
   private var loaded: ModelContainer?
   init(evaluationDirectory: URL? = nil) { self.evaluationDirectory = evaluationDirectory }
-
+  private var warmedDirectory: URL?
   private func container() async throws -> ModelContainer {
     let directory = evaluationDirectory ?? ModelLibrary.directory(.writer)
     if loadedDirectory == directory, let loaded { return loaded }
-    let model = try await LLMModelFactory.shared.loadContainer(
-      from: directory, using: LocalTokenizerLoader())
+    let model: ModelContainer
+    do {
+      model = try await LLMModelFactory.shared.loadContainer(
+        from: directory, using: LocalTokenizerLoader())
+    } catch {
+      if !ModelLibrary.installed(directory) {
+        Task { @MainActor in ModelStorageCache.shared.invalidateAndRefresh() }
+      }
+      throw error
+    }
     fixedSystemPrefixes = WriterSystemPrefixes()
     loadedDirectory = directory
     loaded = model
@@ -191,7 +645,24 @@ actor Writer {
   }
   func warm() async throws {
     try await MLXExecutor.shared.run {
-      _ = try await self.container()
+      try await self.performWarm()
+    }
+  }
+  private func performWarm() async throws {
+    let model = try await self.container()
+    if warmedDirectory != loadedDirectory {
+      try Task.checkCancellation()
+      let store = fixedSystemPrefixes
+      let warmInput = try DictationDraft.message("你好", hints: "")
+      let parameters = GenerateParameters(
+        maxTokens: 2, temperature: 0,
+        prefill: PrefillParameters(stepSize: MemoryProfile.shared.physicalBytes > 16 * 1024 * 1024 * 1024 ? 2048 : 512))
+      _ = try await model.perform { context in
+        try await store.respond(
+          warmInput, instructions: DictationDraft.instructions, owner: model,
+          context: context, parameters: parameters, reusePrefix: true, draftSourceText: nil)
+      }
+      warmedDirectory = loadedDirectory
     }
   }
   func releaseModels() async {
@@ -204,6 +675,7 @@ actor Writer {
     fixedSystemPrefixes = WriterSystemPrefixes()
     loaded = nil
     loadedDirectory = nil
+    warmedDirectory = nil
     Memory.clearCache()
   }
 
@@ -221,15 +693,20 @@ actor Writer {
 
   private func complete(
     _ text: String, _ instructions: String, maxTokens: Int? = nil, fixedSystemPrompt: Bool = false,
-    promptTokenLimit: Int? = nil
+    promptTokenLimit: Int? = nil, draftSourceText: String? = nil
   ) async throws -> String {
     try await MLXExecutor.shared.run {
       let model = try await self.container()
-      let parameters = GenerateParameters(maxTokens: maxTokens ?? min(8192, max(512, text.utf8.count * 2)), temperature: 0)
+      let stepSize = MemoryProfile.shared.physicalBytes > 16 * 1024 * 1024 * 1024 ? 2048 : 512
+      let parameters = GenerateParameters(
+        maxTokens: maxTokens ?? min(8192, max(512, text.utf8.count * 2)),
+        temperature: 0,
+        prefill: PrefillParameters(stepSize: stepSize))
       let store = await self.fixedSystemPrefixes
       let response = try await model.perform { context in
         try await store.respond(text, instructions: instructions, owner: model,
-          context: context, parameters: parameters, reusePrefix: fixedSystemPrompt, promptTokenLimit: promptTokenLimit)
+          context: context, parameters: parameters, reusePrefix: fixedSystemPrompt,
+          promptTokenLimit: promptTokenLimit, draftSourceText: draftSourceText)
       }
       let output = Self.cleanOutput(response)
       try Task.checkCancellation()
@@ -269,7 +746,7 @@ actor Writer {
       不用合并逐个转成 PNG → 1
       把名单整理成表格 → 1
       先不处理了 → 0
-      """, maxTokens: 4)
+      """, maxTokens: 4, fixedSystemPrompt: true)
     return answer == "1"
   }
 
@@ -288,14 +765,14 @@ actor Writer {
     if !WriterPrompts.hasExplicitDraftTopic(request) {
       let intent: String
       do {
-        intent = try await complete(request, WriterPrompts.composeIntent, maxTokens: 12)
+        intent = try await complete(request, WriterPrompts.composeIntent, maxTokens: 12, fixedSystemPrompt: true)
       } catch WriterGenerationError.truncated {
         return nil
       }
       guard intent == "1" else { return nil }
     }
     let draft = try await complete(request, WriterPrompts.composeDraft,
-      maxTokens: min(8192, max(1024, request.utf8.count * 2)))
+      maxTokens: min(8192, max(1024, request.utf8.count * 2)), fixedSystemPrompt: true)
     // A clarification belongs on the recording bar, never in the user's document.
     guard !draft.hasPrefix("NEEDS_INPUT"),
       draft.range(of: #"(?i)^(?:(?:好的|当然可以|当然|可以)[，！。]\s*)?请(?:您)?(?:先)?提供.{0,24}(?:需要我|希望我|想要我|原文|邮件内容|待翻译|待改写)|^(?:(?:sure|of course)[,.!]\s*|(?:好的|当然可以|当然|可以)[，！。]\s*)?please provide (?:the )?(?:original|text to|text you)"#,
@@ -586,7 +1063,8 @@ actor Writer {
       }
       let text = try await complete(
         DictationDraft.message(raw.text, hints: hints), DictationDraft.instructions,
-        maxTokens: min(8192, max(96, raw.text.utf8.count * 2)), fixedSystemPrompt: true)
+        maxTokens: min(8192, max(96, raw.text.utf8.count * 2)), fixedSystemPrompt: true,
+        draftSourceText: raw.text)
       return SpeechTextPolicy.finishDictation(text, source: raw.text, language: raw.language)
     }
   }
@@ -595,7 +1073,8 @@ actor Writer {
     let target = Self.targetLanguage(segment)
     let prompt = WriterPrompts.translation(target: target, preferences: preferences)
     let limit = min(4096, max(96, Int(Double(segment.text.count) * 2.5) + 48))
-    let translation = try await complete(segment.text, prompt, maxTokens: limit)
+    let translation = try await complete(
+      segment.text, prompt, maxTokens: limit, fixedSystemPrompt: true)
     return ArabicNumerals.format(translation)
   }
 
@@ -752,7 +1231,7 @@ actor Writer {
         Otherwise never output that marker.
         """ + (perSection ? "\nApply the requested operation separately to every original paragraph in this passage. Return exactly one replacement paragraph per original paragraph; separate them with blank lines. Keep all identifiers specified by the user." : ""),
         maxTokens: min(6144, max(512, window.text.utf8.count * 2)),
-        fixedSystemPrompt: true, promptTokenLimit: 4096)
+        fixedSystemPrompt: true, promptTokenLimit: 4096, draftSourceText: window.text)
       if draft == "YUJI_DELETE_WINDOW", window.text != draft {
         let deletes = instruction.range(of: #"(?i)删除|删去|删掉|去掉|移除|\b(?:delete|remove|omit|cut)\b"#,
           options: .regularExpression) != nil
@@ -811,7 +1290,7 @@ actor Writer {
       return title.split(separator: "\n", maxSplits: 1)[0] + "\n\n" + source
     }
     let draft = try await complete(input, WriterPrompts.selectedEdit(section: section),
-      fixedSystemPrompt: section, promptTokenLimit: promptTokenLimit)
+      fixedSystemPrompt: true, promptTokenLimit: promptTokenLimit, draftSourceText: source)
     let cleaned = SpeechTextPolicy.removingRewriteLabel(draft)
     guard !cleaned.isEmpty else { throw VoiceError("未生成改写正文") }
     let edited = Self.restoreRewriteLineBreaks(cleaned, source: source, instruction: instruction)

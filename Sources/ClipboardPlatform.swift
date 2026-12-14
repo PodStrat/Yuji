@@ -3,12 +3,12 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-enum ClipboardOriginKind: String, Codable {
+enum ClipboardOriginKind: String, Codable, Sendable {
   case voice
   case system
 }
 
-enum ClipboardContentKind: String, Codable {
+enum ClipboardContentKind: String, Codable, Sendable {
   case text
   case richText
   case html
@@ -18,14 +18,14 @@ enum ClipboardContentKind: String, Codable {
   case platformObject
 }
 
-struct CapturedRepresentation: Equatable {
+struct CapturedRepresentation: Equatable, Sendable {
   let itemIndex: Int
   let typeOrder: Int
   let uti: String
   let data: Data
 }
 
-struct PlatformAnalysis: Equatable {
+struct PlatformAnalysis: Equatable, Sendable {
   let platformID: String
   let platformName: String
   let sourceBundleID: String
@@ -39,6 +39,13 @@ struct PlatformAnalysis: Equatable {
   let previewTitle: String
   let imageWidth: Int?
   let imageHeight: Int?
+}
+
+struct ClipboardCaptureSnapshot: Sendable {
+  let items: [[CapturedRepresentation]]
+  let frontmostBundleID: String
+  let frontmostAppName: String
+  let windowTitle: String?
 }
 
 enum ChromiumPickleParser {
@@ -629,6 +636,35 @@ enum ClipboardPlatformDetector {
       in: trimmed,
       range: NSRange(trimmed.startIndex..., in: trimmed),
       withTemplate: " ")
+  }
+
+  nonisolated(unsafe) static var debugThumbnailBuildCount = 0
+
+  static func makeThumbnailPNG(from reps: [CapturedRepresentation]) -> Data? {
+    let imageTypes = ["public.png", "public.jpeg", "public.tiff", "com.compuserve.gif", "org.webmproject.webp", "public.heic"]
+    for uti in imageTypes {
+      guard let data = reps.first(where: { $0.uti == uti })?.data,
+        let source = CGImageSourceCreateWithData(data as CFData, nil)
+      else { continue }
+      let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: 320,
+      ]
+      debugThumbnailBuildCount += 1
+      guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+        continue
+      }
+      let destData = NSMutableData()
+      guard let dest = CGImageDestinationCreateWithData(destData, "public.png" as CFString, 1, nil) else {
+        continue
+      }
+      CGImageDestinationAddImage(dest, cgImage, nil)
+      if CGImageDestinationFinalize(dest) {
+        return destData as Data
+      }
+    }
+    return nil
   }
 
   static func isImageUTI(_ uti: String) -> Bool {

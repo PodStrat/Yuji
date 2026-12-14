@@ -52,6 +52,14 @@ private let qwen3ASRLanguageAliases: [String: String] = [
     "japanese": "Japanese",
 ]
 
+private func featExtractOutputLength(_ inputLength: Int) -> Int {
+    let leave = inputLength % 100
+    let f1 = Int(floor(Double(leave - 1) / 2.0)) + 1
+    let f2 = Int(floor(Double(f1 - 1) / 2.0)) + 1
+    let f3 = Int(floor(Double(f2 - 1) / 2.0)) + 1
+    return f3 + (inputLength / 100) * 13
+}
+
 func getFeatExtractOutputLengths(_ inputLengths: MLXArray) -> MLXArray {
     let inputLengthsLeave = inputLengths % 100
     let featLengths = floorDiv(inputLengthsLeave - 1, 2) + 1
@@ -349,6 +357,7 @@ public class Qwen3ASRAudioEncoder: Module {
         var hiddenList: [MLXArray] = []
         var chunkIdx = 0
 
+        let needChunkEval = paddedChunks.count > convBatchSize
         for batchStart in stride(from: 0, to: paddedChunks.count, by: convBatchSize) {
             let batchEnd = min(batchStart + convBatchSize, paddedChunks.count)
             let batchSlice = Array(paddedChunks[batchStart..<batchEnd])
@@ -371,8 +380,9 @@ public class Qwen3ASRAudioEncoder: Module {
             let posEmb = positionalEmbedding(x.dim(1))
             x = x + posEmb.expandedDimensions(axis: 0)
 
-            eval(x)
-            GPU.clearCache()
+            if needChunkEval {
+                eval(x)
+            }
 
             // Extract valid-length hidden states
             for i in 0..<batchLen {
@@ -415,6 +425,10 @@ public class Qwen3ASRAudioEncoder: Module {
 
         // Process each size-group through all transformer layers in bounded window batches.
         let encoderBatchSize = 4
+        let totalWindowBatches = windowsByLen.values.reduce(0) {
+            $0 + (($1.count + encoderBatchSize - 1) / encoderBatchSize)
+        }
+        let needWindowEval = totalWindowBatches > 1
         var processedWindows: [(index: Int, data: MLXArray)] = []
 
         for (_, group) in windowsByLen {
@@ -427,8 +441,9 @@ public class Qwen3ASRAudioEncoder: Module {
                 for layer in layers {
                     batch = layer(batch, mask: nil)
                 }
-                eval(batch)
-                GPU.clearCache()
+                if needWindowEval {
+                    eval(batch)
+                }
 
                 for (j, item) in batchItems.enumerated() {
                     processedWindows.append((index: item.index, data: batch[j]))
@@ -740,6 +755,44 @@ public class Qwen3ASRModel: Module {
     public func mergeAudioFeatures(
         inputsEmbeds: MLXArray,
         audioFeatures: MLXArray,
+        tokenIds: [Int]
+    ) -> MLXArray {
+        let batchSize = inputsEmbeds.dim(0)
+        let seqLen = inputsEmbeds.dim(1)
+        let hiddenDim = inputsEmbeds.dim(2)
+
+        guard let firstAudioPos = tokenIds.firstIndex(of: config.audioTokenId),
+              audioFeatures.dim(0) > 0
+        else {
+            return inputsEmbeds
+        }
+
+        var numAudioTokens = 0
+        for id in tokenIds[firstAudioPos...] {
+            if id == config.audioTokenId { numAudioTokens += 1 }
+            else { break }
+        }
+        guard numAudioTokens > 0 else { return inputsEmbeds }
+
+        let numToReplace = min(numAudioTokens, audioFeatures.dim(0))
+        let flatEmbeds = inputsEmbeds.reshaped(-1, hiddenDim)
+        let totalLen = flatEmbeds.dim(0)
+        let endAudioPos = firstAudioPos + numToReplace
+        var parts: [MLXArray] = []
+        if firstAudioPos > 0 {
+            parts.append(flatEmbeds[0..<firstAudioPos])
+        }
+        parts.append(audioFeatures[0..<numToReplace])
+        if endAudioPos < totalLen {
+            parts.append(flatEmbeds[endAudioPos..<totalLen])
+        }
+
+        return MLX.concatenated(parts, axis: 0).reshaped(batchSize, seqLen, hiddenDim)
+    }
+
+    public func mergeAudioFeatures(
+        inputsEmbeds: MLXArray,
+        audioFeatures: MLXArray,
         inputIds: MLXArray
     ) -> MLXArray {
         let flatMask = (inputIds .== MLXArray(Int32(config.audioTokenId))).reshaped(-1)
@@ -777,6 +830,14 @@ public class Qwen3ASRModel: Module {
         return MLX.concatenated(parts, axis: 0).reshaped(batchSize, seqLen, hiddenDim)
     }
 
+    func preprocessSingleAudio(_ audio: MLXArray) -> (MLXArray, Int) {
+        let melSpec = spectrogram(audio)
+        let inputFeatures = melSpec.transposed(1, 0).expandedDimensions(axis: 0)
+        let numFrames = melSpec.dim(0)
+        let numAudioTokens = featExtractOutputLength(numFrames)
+        return (inputFeatures, numAudioTokens)
+    }
+
     // MARK: - Audio Preprocessing
 
     public func preprocessAudio(_ audio: MLXArray) -> (MLXArray, MLXArray, Int) {
@@ -789,11 +850,7 @@ public class Qwen3ASRModel: Module {
         // Create attention mask (all ones for single audio)
         let numFrames = melSpec.dim(0)
         let featureAttentionMask = MLX.ones([1, numFrames]).asType(.int32)
-
-        // Compute number of audio tokens after CNN
-        let audioLengths = featureAttentionMask.sum(axis: -1).asType(.int32)
-        let aftercnnLens = getFeatExtractOutputLengths(audioLengths)
-        let numAudioTokens = Int(aftercnnLens[0].item(Int32.self))
+        let numAudioTokens = featExtractOutputLength(numFrames)
 
         return (inputFeatures, featureAttentionMask, numAudioTokens)
     }
@@ -894,11 +951,11 @@ public class Qwen3ASRModel: Module {
             + assistantPrefix
     }
 
-    public func buildPrompt(
+    public func buildPromptWithTokenIds(
         numAudioTokens: Int,
         context: String = "",
         language: String? = nil
-    ) -> MLXArray {
+    ) -> (inputIds: MLXArray, tokenIds: [Int]) {
         guard let tokenizer = tokenizer else {
             fatalError("Tokenizer not loaded")
         }
@@ -909,7 +966,15 @@ public class Qwen3ASRModel: Module {
             language: language
         )
         let tokenIds = tokenizer.encode(text: prompt)
-        return MLXArray(tokenIds.map { Int32($0) }).expandedDimensions(axis: 0)
+        return (MLXArray(tokenIds.map { Int32($0) }).expandedDimensions(axis: 0), tokenIds)
+    }
+
+    public func buildPrompt(
+        numAudioTokens: Int,
+        context: String = "",
+        language: String? = nil
+    ) -> MLXArray {
+        buildPromptWithTokenIds(numAudioTokens: numAudioTokens, context: context, language: language).inputIds
     }
 
     // MARK: - Cache Creation
@@ -925,16 +990,23 @@ public class Qwen3ASRModel: Module {
     func generateSingleChunk(
         audio: MLXArray,
         maxTokens: Int,
-        context: String
+        context: String,
+        shouldContinue: (() -> Bool)? = nil
     ) throws -> (text: String, language: String?) {
         func decode(_ samples: MLXArray, language: String?, checkRepeatedWord: Bool = true) throws -> DecodedChunk {
             try decodeChunk(audio: samples, maxTokens: maxTokens, context: context, language: language,
-                checkRepeatedWord: useCalibratedDecoder && checkRepeatedWord)
+                checkRepeatedWord: useCalibratedDecoder && checkRepeatedWord, shouldContinue: shouldContinue)
         }
         var result = try decode(audio, language: nil)
+        if shouldContinue?() == false {
+            return ("", nil)
+        }
         if result.triedMixedLanguage && SpeechTextPolicy.retryEnglishAfterAmbiguousHeader(result.text) {
             let english = try decode(audio, language: "English")
             if SpeechTextPolicy.acceptEnglishRetry(english.text, original: result.text) { result = english }
+        }
+        if shouldContinue?() == false {
+            return ("", nil)
         }
         if let alternative = result.polarityAlternative {
             // Re-listen only if negation nearly tied the first of two identical tokens.
@@ -959,8 +1031,18 @@ public class Qwen3ASRModel: Module {
         let polarityAlternative: String?
     }
 
+    private func projectLastToken(_ hiddenStates: MLXArray) -> MLXArray {
+        let seqLen = hiddenStates.dim(1)
+        let last = hiddenStates[0..., (seqLen - 1)..<seqLen, 0...]
+        if let lmHead {
+            return lmHead(last)
+        }
+        return model.embedTokens.asLinear(last)
+    }
+
     private func decodeChunk(
-        audio: MLXArray, maxTokens: Int, context: String, language: String?, checkRepeatedWord: Bool
+        audio: MLXArray, maxTokens: Int, context: String, language: String?, checkRepeatedWord: Bool,
+        shouldContinue: (() -> Bool)? = nil
     ) throws -> DecodedChunk {
         try Task.checkCancellation()
         guard let tokenizer = tokenizer else {
@@ -970,59 +1052,57 @@ public class Qwen3ASRModel: Module {
         let eosTokenIds = [151645, 151643]
         let prefillStepSize = 2048
 
-        defer { GPU.clearCache() }
-
-        let (inputFeatures, featureAttentionMask, numAudioTokens) = preprocessAudio(audio)
-        let inputIds = buildPrompt(
+        let (inputFeatures, numAudioTokens) = preprocessSingleAudio(audio)
+        let (inputIds, tokenIds) = buildPromptWithTokenIds(
             numAudioTokens: numAudioTokens,
             context: context,
             language: language
         )
 
         let inputsEmbeds: MLXArray = {
-            let audioFeatures = getAudioFeatures(inputFeatures, featureAttentionMask: featureAttentionMask)
-            eval(audioFeatures)
-
+            let audioFeatures = getAudioFeatures(inputFeatures, featureAttentionMask: nil)
             let embeds = model.embedTokens(inputIds)
-            let merged = mergeAudioFeatures(
+            return mergeAudioFeatures(
                 inputsEmbeds: embeds,
                 audioFeatures: audioFeatures.asType(embeds.dtype),
-                inputIds: inputIds
+                tokenIds: tokenIds
             )
-            eval(merged)
-            return merged
         }()
-        GPU.clearCache()
 
         let cache = makeCache()
 
-        // Chunked prefill (mlx-lm.generate_step pattern): keeps lazy graph small,
-        // materializes cache state between chunks, frees intermediate buffers.
-        let totalTokens = inputIds.dim(1)
-        var processedTokens = 0
-        while totalTokens - processedTokens > 1 {
-            let remaining = (totalTokens - processedTokens) - 1
-            let n = min(prefillStepSize, remaining)
+        let totalTokens = tokenIds.count
+        let firstLogits: MLXArray
+        if totalTokens <= prefillStepSize {
             try Task.checkCancellation()
-            let chunkEmbeds = inputsEmbeds[0..., processedTokens..<(processedTokens + n), 0...]
-            _ = model(inputsEmbeds: chunkEmbeds, cache: cache)
-            // The next chunk reads every layer's K/V. Only the final prompt position needs logits.
-            eval(cache.flatMap { $0.innerState() })
-            GPU.clearCache()
-            processedTokens += n
+            let hidden = model(inputsEmbeds: inputsEmbeds, cache: cache)
+            firstLogits = projectLastToken(hidden)
+        } else {
+            var processedTokens = 0
+            var terminalHidden: MLXArray?
+            while processedTokens < totalTokens {
+                try Task.checkCancellation()
+                let remaining = totalTokens - processedTokens
+                let n = min(prefillStepSize, remaining)
+                let chunkEmbeds = inputsEmbeds[0..., processedTokens..<(processedTokens + n), 0...]
+                let hidden = model(inputsEmbeds: chunkEmbeds, cache: cache)
+                processedTokens += n
+                if processedTokens < totalTokens {
+                    eval(cache.flatMap { $0.innerState() })
+                } else {
+                    terminalHidden = hidden
+                }
+            }
+            firstLogits = projectLastToken(terminalHidden!)
         }
-
-        let lastIds = inputIds[0..., processedTokens..<totalTokens]
-        let lastEmbeds = inputsEmbeds[0..., processedTokens..<totalTokens, 0...]
-        let firstLogits = callAsFunction(
-            inputIds: lastIds,
-            inputEmbeddings: lastEmbeds,
-            cache: cache
-        )
 
         let firstLast = firstLogits[0..., -1, 0...]
         var prevTokenArr = firstLast.argMax(axis: -1)
         asyncEval(prevTokenArr)
+
+        if shouldContinue?() == false {
+            return DecodedChunk(text: "", language: nil, triedMixedLanguage: false, polarityAlternative: nil)
+        }
 
         var generatedTokens: [Int] = []
         var triedMixedLanguage = false

@@ -219,11 +219,9 @@ struct MelSpectrogram {
         let numFrames = freqs.dim(0)
         let kept = numFrames > 1 ? freqs[0..<(numFrames - 1)] : freqs
         let magnitudes = MLX.abs(kept).square()
-        eval(magnitudes)  // Allow MLX to free STFT complex output
 
         // Apply mel filterbank: [numFrames, nFreqs] @ [nFreqs, nMels] = [numFrames, nMels]
         var melSpec = MLX.matmul(magnitudes, filters)
-        eval(melSpec)  // Allow MLX to free magnitudes and filters
 
         // Apply log scaling with clamping (Whisper-style normalization)
         melSpec = MLX.maximum(melSpec, MLXArray(Float(1e-10)))

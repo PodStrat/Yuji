@@ -16,12 +16,14 @@ private enum CapturePurpose {
   let id = UUID(), stream = AudioStream(), app: String
   let purpose: CapturePurpose
   let origin: NSRunningApplication?
-  var recognitionContext = ""
+  var recognitionContextTask: Task<String, Never>?
   lazy var recognitionTerms: Task<[String], Never> = {
     switch purpose {
     case .voice(_, let vocab):
-      return Task.detached(priority: .userInitiated) { [app, recognitionContext] in
-        vocab.recognitionTerms(app: app, context: recognitionContext)
+      let contextTask = self.recognitionContextTask
+      return Task.detached(priority: .userInitiated) { [app, contextTask] in
+        let context = await contextTask?.value ?? ""
+        return vocab.recognitionTerms(app: app, context: context)
       }
     case .rewrite, .compose, .files, .practice:
       return Task { [] }
@@ -31,6 +33,7 @@ private enum CapturePurpose {
   var parts: [Transcript] = []
 
   func cancel() {
+    recognitionContextTask?.cancel()
     for segment in segments { segment.cancel() }
   }
 
@@ -105,7 +108,7 @@ enum VoicePracticeState: Equatable {
       clipboard?.setSuppressed(suppressed, currentChangeCount: count)
     }
     lexicon.onCorrection = { [weak clipboard] recordID, corrected in
-      clipboard?.updateVoiceEntry(recognitionID: recordID, text: corrected)
+      clipboard?.updateVoiceEntryAsync(recognitionID: recordID, text: corrected)
     }
     clipboard.onNotice = { [weak self] message, notice in
       let style: VoiceNotice = switch notice {
@@ -155,6 +158,7 @@ enum VoicePracticeState: Equatable {
     permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.checkPermissions() }
     }
+    ModelStorageCache.shared.ensureLoaded(force: true)
     Task {
       await Task.yield()
       if !busy { warm() }
@@ -355,14 +359,15 @@ enum VoicePracticeState: Equatable {
   }
   private var shouldEagerWarmWriter: Bool {
     MemoryProfile.shared.shouldEagerWarmWriter(
-      modelBytes: ModelLibrary.installedBytes(in: ModelLibrary.directory(.writer)))
+      modelBytes: ModelStorageCache.shared.activeWriterBytes)
   }
   func modelsDidChange() {
+    ModelStorageCache.shared.invalidateAndRefresh()
     warm()
     if !permissionsReady { ui.settings(.permissions) }
   }
   private func warm() {
-    guard ModelLibrary.ready else { return }
+    guard ModelStorageCache.shared.ready else { return }
     warmTask?.cancel()
     let warmWriter = shouldEagerWarmWriter
     warmTask = Task {
@@ -417,7 +422,7 @@ enum VoicePracticeState: Equatable {
     }
     guard !busy else { return }
     let origin = NSWorkspace.shared.frontmostApplication
-    guard ModelLibrary.ready else { ui.settings(.models); return }
+    guard ModelStorageCache.shared.ready else { ui.settings(.models); return }
     switch action {
     case .voice(let mode) where mode != .rewrite:
       if requireMicrophone() {
@@ -549,8 +554,12 @@ enum VoicePracticeState: Equatable {
         self.overlay.showNotice(error.localizedDescription, style: .failure)
       }
     }
-    if case .voice = purpose {
-      s.recognitionContext = EditTarget.capture(in: origin)?.precedingText ?? ""
+    if case .voice = purpose, let origin {
+      let pid = origin.processIdentifier
+      let appID = origin.bundleIdentifier ?? ""
+      s.recognitionContextTask = Task.detached(priority: .userInitiated) {
+        EditTarget.capturePrecedingText(pid: pid, appID: appID)
+      }
     }
     warm()
     meter = Timer(timeInterval: 0.1, repeats: true) { [weak self, weak s] _ in
@@ -735,7 +744,7 @@ enum VoicePracticeState: Equatable {
     let unchanged: Bool
     if case .unchanged = delivery { unchanged = true } else { unchanged = false }
     if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !unchanged {
-      clipboard.recordVoice(
+      clipboard.recordVoiceAsync(
         text: text,
         mode: voiceMode,
         targetAppBundleID: capture.app,
@@ -777,6 +786,35 @@ enum VoicePracticeState: Equatable {
     overlay.hide()
     scheduleIdle()
   }
+
+  func benchmarkHotkeyTurn(origin: NSRunningApplication?) -> (keyToFlushMs: Double, turnTotalMs: Double) {
+    let t0 = now()
+    guard ModelStorageCache.shared.ready else {
+      let elapsed = (now() - t0) * 1000
+      return (elapsed, elapsed)
+    }
+    let vocab = lexicon.snapshot(app: origin?.bundleIdentifier ?? "")
+    edits.finish()
+    speechSleepJob?.invalidate()
+    writerSleepJob?.invalidate()
+    let s = Capture(.voice(.dictate, vocab), origin: origin)
+    overlay.show(.listening(.dictate))
+    CATransaction.flush()
+    let tFlush = now()
+    if let origin {
+      let pid = origin.processIdentifier
+      let appID = origin.bundleIdentifier ?? ""
+      s.recognitionContextTask = Task.detached(priority: .userInitiated) {
+        EditTarget.capturePrecedingText(pid: pid, appID: appID)
+      }
+    }
+    _ = shouldEagerWarmWriter
+    let tEnd = now()
+    s.cancel()
+    overlay.hide()
+    return ((tFlush - t0) * 1000, (tEnd - t0) * 1000)
+  }
+
   private func show(message: String) {
     overlay.showNotice(message)
   }

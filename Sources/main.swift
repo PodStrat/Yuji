@@ -47,6 +47,44 @@ if arguments.count == 3,
   }
   dispatchMain()
 }
+if arguments.count >= 2, arguments[0] == "--bench-models-ui" {
+  let rounds = arguments.count >= 3 ? (Int(arguments[2]) ?? 30) : 30
+  MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    Task { @MainActor in
+      await SystemChecks.benchModelsUI(outputPath: arguments[1], rounds: rounds)
+      exit(0)
+    }
+    app.run()
+  }
+}
+if arguments.count >= 2, arguments[0] == "--bench-hotkey-ui" {
+  let rounds = arguments.count >= 3 ? (Int(arguments[2]) ?? 50) : 50
+  MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    Task { @MainActor in
+      await SystemChecks.benchHotkeyUI(outputPath: arguments[1], rounds: rounds)
+      exit(0)
+    }
+    app.run()
+  }
+}
+if arguments.count == 3, arguments[0] == "--bench-stop-to-draft" {
+  Task {
+    do { try await Evaluation.benchStopToDraft(arguments[1], arguments[2]); exit(0) }
+    catch { fputs(error.localizedDescription + "\n", stderr); exit(1) }
+  }
+  dispatchMain()
+}
+if arguments.count == 2, arguments[0] == "--bench-long-capacity" {
+  Task {
+    do { try await Evaluation.benchLongCapacity(arguments[1]); exit(0) }
+    catch { fputs(error.localizedDescription + "\n", stderr); exit(1) }
+  }
+  dispatchMain()
+}
 if [2, 3].contains(arguments.count), ["--evaluate", "--evaluate-drafts"].contains(arguments[0]) {
   Task {
     do {

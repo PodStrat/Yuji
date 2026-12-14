@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import MLXLLM
 
-enum ModelRole: String, Codable, CaseIterable {
+enum ModelRole: String, Codable, CaseIterable, Sendable {
   case speech = "Speech"
   case writer = "Writer"
   var title: String { self == .speech ? "语音识别" : "文字整理与翻译" }
@@ -42,7 +42,7 @@ enum ModelMemoryFit: Equatable {
   case unknown
 }
 
-struct LibraryModel: Codable, Hashable, Identifiable {
+struct LibraryModel: Codable, Hashable, Identifiable, Sendable {
   var name: String
   let role: ModelRole
   var repository: String? = nil
@@ -78,13 +78,13 @@ struct LibraryModel: Codable, Hashable, Identifiable {
   }
 }
 
-enum LocalModelStorage: Equatable {
+enum LocalModelStorage: Equatable, Sendable {
   case library
   case legacySet
   case bundled
 }
 
-struct LocalModel: Identifiable {
+struct LocalModel: Identifiable, Sendable {
   let id: String
   let name: String
   let directory: URL
@@ -102,7 +102,8 @@ struct LocalModel: Identifiable {
   init(
     id: String, name: String, directory: URL, activeRole: ModelRole?,
     roleHint: ModelRole? = nil, storage: LocalModelStorage = .library,
-    removableModel: LibraryModel?, isCustomCatalogEntry: Bool = false
+    removableModel: LibraryModel?, isCustomCatalogEntry: Bool = false,
+    precomputedBytes: Int64? = nil
   ) {
     self.id = id
     self.name = name
@@ -112,7 +113,7 @@ struct LocalModel: Identifiable {
     self.storage = storage
     self.removableModel = removableModel
     self.isCustomCatalogEntry = isCustomCatalogEntry
-    let total = ModelLibrary.installedBytes(in: directory)
+    let total = precomputedBytes ?? ModelLibrary.installedBytes(in: directory)
     self.bytes = total
     self.sizeText = total > 0
       ? ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
@@ -120,7 +121,7 @@ struct LocalModel: Identifiable {
   }
 }
 
-struct ModelStorageSummary: Equatable {
+struct ModelStorageSummary: Equatable, Sendable {
   let installedBytes: Int64
   let reclaimableCacheBytes: Int64
   let hasStaleCacheEntries: Bool
@@ -208,7 +209,23 @@ enum ModelLibrary {
     return childPath.hasPrefix(parentPath + "/")
   }
 
+  private static let debugScanLock = NSLock()
+  private static var _debugFileStatFolderScans = 0
+  static var debugFileStatFolderScans: Int {
+    debugScanLock.lock()
+    defer { debugScanLock.unlock() }
+    return _debugFileStatFolderScans
+  }
+  static func resetDebugFileStatFolderScans() {
+    debugScanLock.lock()
+    _debugFileStatFolderScans = 0
+    debugScanLock.unlock()
+  }
+
   private static func collectFileStats(in folder: URL) -> [FileStatInfo] {
+    debugScanLock.lock()
+    _debugFileStatFolderScans += 1
+    debugScanLock.unlock()
     guard let files = FileManager.default.enumerator(
       at: folder, includingPropertiesForKeys: nil)
     else { return [] }
@@ -773,9 +790,13 @@ enum ModelLibrary {
     return freedBytes
   }
 
-  static func directory(_ role: ModelRole) -> URL {
-    if let key = selectedID(role) { return root.appendingPathComponent(key) }
-    return ModelLocation.active().appendingPathComponent(role.rawValue)
+  static func directory(
+    _ role: ModelRole, selected: [ModelRole: String]? = nil,
+    library: URL = root, activeSet: URL = ModelLocation.active()
+  ) -> URL {
+    let key = selected?[role] ?? selectedID(role)
+    if let key { return library.appendingPathComponent(key) }
+    return activeSet.appendingPathComponent(role.rawValue)
   }
   static func installed(_ folder: URL) -> Bool {
     FileManager.default.fileExists(atPath: folder.appendingPathComponent("config.json").path)
@@ -786,6 +807,305 @@ enum ModelLibrary {
       }
   }
   static var ready: Bool { ModelRole.allCases.allSatisfy { installed(directory($0)) } }
+
+  static func scanSnapshot(
+    library: URL = root, sets: URL = ModelLocation.root,
+    activeSet: URL = ModelLocation.active(), catalogFile: URL = catalog,
+    selectionFile: URL = selection
+  ) -> ModelStorageSnapshot {
+    let fingerprint = ModelStorageFingerprint.capture(
+      library: library, sets: sets, catalogFile: catalogFile, selectionFile: selectionFile)
+    let defaultModels: [LibraryModel]
+    var allEntries: [LibraryModel] = []
+    var catalogError: String?
+    do {
+      defaultModels = try defaults()
+      let catalogResult = settingsCatalog(builtIn: defaultModels, file: catalogFile)
+      allEntries = catalogResult.entries
+      catalogError = catalogResult.warning
+    } catch {
+      defaultModels = []
+      allEntries = []
+      catalogError = "无法读取模型清单。\n" + error.localizedDescription
+    }
+
+    var selected: [ModelRole: String] = [:]
+    for role in ModelRole.allCases {
+      selected[role] = selectedID(role, from: selectionFile)
+    }
+
+    let catalogMap = Dictionary(
+      (allEntries + defaultModels).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    let defaultIDs = Set(defaultModels.map(\.id))
+
+    var models: [String: LocalModel] = [:]
+    var managedSeenInodes = Set<FileIdentity>()
+    var managedInstalledBytes: Int64 = 0
+    var bytesByPath: [String: Int64] = [:]
+    var installedPathSet = Set<String>()
+
+    func registerInstalledFolder(_ folder: URL, storage: LocalModelStorage) -> Int64 {
+      let stats = collectFileStats(in: folder)
+      var perModelSeen = Set<FileIdentity>()
+      var perModelBytes: Int64 = 0
+      for info in stats {
+        if perModelSeen.insert(info.identity).inserted {
+          perModelBytes += info.bytes
+        }
+        if storage != .bundled, managedSeenInodes.insert(info.identity).inserted {
+          managedInstalledBytes += info.bytes
+        }
+      }
+      let stdPath = folder.standardizedFileURL.path
+      bytesByPath[stdPath] = perModelBytes
+      installedPathSet.insert(stdPath)
+      return perModelBytes
+    }
+
+    for folder in hexDirectories(in: library) where installed(folder) {
+      let id = folder.lastPathComponent
+      let model = catalogMap[id]
+      let catalogEntry = allEntries.first { $0.id == id }
+      let bytes = registerInstalledFolder(folder, storage: .library)
+      models[id] = LocalModel(
+        id: id, name: model?.name ?? "本地模型 · \(id.prefix(8))", directory: folder,
+        activeRole: selected.first { $0.value == id }?.key,
+        roleHint: model?.role, storage: .library,
+        removableModel: catalogEntry,
+        isCustomCatalogEntry: catalogEntry != nil && !defaultIDs.contains(id),
+        precomputedBytes: bytes)
+    }
+
+    let current = activeSet.standardizedFileURL.path
+    let otherSets = hexDirectories(in: sets).filter { $0.standardizedFileURL.path != current }
+    for set in [activeSet] + otherSets {
+      let isCurrent = set.standardizedFileURL.path == current
+      let storage: LocalModelStorage = isStrictlyInside(set, root: sets) ? .legacySet : .bundled
+      for role in ModelRole.allCases {
+        let folder = set.appendingPathComponent(role.rawValue, isDirectory: true)
+        guard installed(folder) else { continue }
+        let knownID = isCurrent ? legacyDefaultID(for: role, in: defaultModels) : nil
+        let id = knownID ?? "\(set.lastPathComponent):\(role.rawValue)"
+        let active = isCurrent && selected[role] == nil
+        let key = models[id] == nil ? id : "\(set.lastPathComponent):\(role.rawValue)"
+        let bytes = registerInstalledFolder(folder, storage: storage)
+        models[key] = LocalModel(
+          id: id,
+          name: catalogMap[id].map { $0.name + "（旧版）" }
+            ?? "旧版\(role.title)模型 · \(set.lastPathComponent.prefix(8))",
+          directory: folder, activeRole: active ? role : nil,
+          roleHint: role, storage: storage, removableModel: nil,
+          isCustomCatalogEntry: false, precomputedBytes: bytes)
+      }
+    }
+
+    let sortedLocals = models.values.sorted {
+      if $0.isActive != $1.isActive { return $0.isActive }
+      if $0.activeRole != $1.activeRole { return $0.activeRole == .speech }
+      return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+    }
+
+    let managedLocals = sortedLocals.filter { $0.storage != .bundled }
+    let installedPaths = Set(managedLocals.map { $0.directory.standardizedFileURL.path })
+    let fm = FileManager.default
+    var reclaimableBytes: Int64 = 0
+    var hasStaleCacheEntries = false
+
+    if (try? managedFolderExists(library)) == true {
+      let downloads = library.appendingPathComponent(".downloads", isDirectory: true)
+      if (try? managedFolderExists(downloads)) == true,
+        let items = try? fm.contentsOfDirectory(at: downloads, includingPropertiesForKeys: nil)
+      {
+        for item in items {
+          guard let info = fileStat(item), info.isRegularFile else { continue }
+          hasStaleCacheEntries = true
+          if item.lastPathComponent.hasSuffix(".part") || info.linkCount <= 1 {
+            reclaimableBytes += info.bytes
+          }
+        }
+      }
+      if let children = try? fm.contentsOfDirectory(at: library, includingPropertiesForKeys: nil) {
+        for child in children {
+          let name = child.lastPathComponent
+          if name.hasPrefix(".install-") {
+            hasStaleCacheEntries = true
+            reclaimableBytes += uniqueRegularBytes(in: [child])
+          } else if name.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+            !installed(child)
+          {
+            hasStaleCacheEntries = true
+            reclaimableBytes += uniqueRegularBytes(in: [child])
+          }
+        }
+      }
+    }
+
+    if (try? managedFolderExists(sets)) == true {
+      for set in hexDirectories(in: sets) {
+        for role in ModelRole.allCases {
+          let folder = set.appendingPathComponent(role.rawValue, isDirectory: true)
+          guard fm.fileExists(atPath: folder.path),
+            !installedPaths.contains(folder.standardizedFileURL.path)
+          else { continue }
+          hasStaleCacheEntries = true
+          reclaimableBytes += uniqueRegularBytes(in: [folder])
+        }
+      }
+    }
+
+    let importedIDs = Set(allEntries.filter { $0.folder != nil && $0.repository == nil }.map(\.id))
+    let hasDownloadedModels =
+      managedLocals.contains { $0.storage == .legacySet || !importedIDs.contains($0.id) }
+      || reclaimableBytes > 0
+      || hasStaleCacheEntries
+
+    let summary = ModelStorageSummary(
+      installedBytes: managedInstalledBytes,
+      reclaimableCacheBytes: reclaimableBytes,
+      hasStaleCacheEntries: hasStaleCacheEntries,
+      hasDownloadedModels: hasDownloadedModels)
+
+    let visible = visibleEntries(
+      allEntries, installedIDs: Set(sortedLocals.map(\.id)), selectedIDs: Set(selected.values))
+    var activeIDs: [ModelRole: String] = [:]
+    for local in sortedLocals {
+      if let role = local.activeRole { activeIDs[role] = local.id }
+    }
+
+    let isReady = ModelRole.allCases.allSatisfy { role in
+      let dir = directory(role, selected: selected, library: library, activeSet: activeSet)
+      return installedPathSet.contains(dir.standardizedFileURL.path) || installed(dir)
+    }
+    let writerDir = directory(.writer, selected: selected, library: library, activeSet: activeSet)
+    let writerBytes = bytesByPath[writerDir.standardizedFileURL.path] ?? installedBytes(in: writerDir)
+
+    return ModelStorageSnapshot(
+      defaultModels: defaultModels,
+      allEntries: allEntries,
+      catalogError: catalogError,
+      selected: selected,
+      localModels: sortedLocals,
+      visibleEntries: visible,
+      storageSummary: summary,
+      activeIDs: activeIDs,
+      ready: isReady,
+      activeWriterBytes: writerBytes,
+      fingerprint: fingerprint)
+  }
+}
+
+struct ModelStorageFingerprint: Equatable, Sendable {
+  struct StatStamp: Equatable, Sendable {
+    let exists: Bool
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let size: Int64
+
+    static func capture(_ url: URL) -> StatStamp {
+      var st = stat()
+      guard lstat(url.path, &st) == 0 else {
+        return StatStamp(exists: false, mtimeSec: 0, mtimeNsec: 0, size: 0)
+      }
+      return StatStamp(
+        exists: true,
+        mtimeSec: Int(st.st_mtimespec.tv_sec),
+        mtimeNsec: Int(st.st_mtimespec.tv_nsec),
+        size: Int64(st.st_size))
+    }
+  }
+
+  let library: StatStamp
+  let sets: StatStamp
+  let catalog: StatStamp
+  let selection: StatStamp
+
+  static func capture(
+    library: URL = ModelLibrary.root,
+    sets: URL = ModelLocation.root,
+    catalogFile: URL = ModelLibrary.catalog,
+    selectionFile: URL = ModelLibrary.selection
+  ) -> ModelStorageFingerprint {
+    ModelStorageFingerprint(
+      library: .capture(library),
+      sets: .capture(sets),
+      catalog: .capture(catalogFile),
+      selection: .capture(selectionFile))
+  }
+}
+
+struct ModelStorageSnapshot: Sendable {
+  let defaultModels: [LibraryModel]
+  let allEntries: [LibraryModel]
+  let catalogError: String?
+  let selected: [ModelRole: String]
+  let localModels: [LocalModel]
+  let visibleEntries: [LibraryModel]
+  let storageSummary: ModelStorageSummary
+  let activeIDs: [ModelRole: String]
+  let ready: Bool
+  let activeWriterBytes: Int64
+  let fingerprint: ModelStorageFingerprint
+}
+
+@MainActor final class ModelStorageCache: ObservableObject {
+  static let shared = ModelStorageCache()
+
+  @Published private(set) var snapshot: ModelStorageSnapshot?
+  private var inFlightTask: Task<ModelStorageSnapshot, Never>?
+  private var generation: UInt64 = 0
+
+  var ready: Bool { snapshot?.ready ?? ModelLibrary.ready }
+  var activeWriterBytes: Int64 {
+    snapshot?.activeWriterBytes ?? ModelLibrary.installedBytes(in: ModelLibrary.directory(.writer))
+  }
+
+  func ensureLoaded(force: Bool = false) {
+    if !force, let snap = snapshot, snap.fingerprint == ModelStorageFingerprint.capture() {
+      return
+    }
+    if inFlightTask != nil, !force { return }
+    _ = startScan(force: force)
+  }
+
+  @discardableResult
+  func refreshNow(force: Bool = true) async -> ModelStorageSnapshot {
+    if !force, let snap = snapshot, snap.fingerprint == ModelStorageFingerprint.capture() {
+      return snap
+    }
+    if let existing = inFlightTask, !force {
+      return await existing.value
+    }
+    let task = startScan(force: force)
+    return await task.value
+  }
+
+  func waitForIdle() async {
+    while let task = inFlightTask {
+      _ = await task.value
+    }
+  }
+
+  func invalidateAndRefresh() {
+    generation &+= 1
+    _ = startScan(force: true)
+  }
+
+  private func startScan(force: Bool) -> Task<ModelStorageSnapshot, Never> {
+    if force { generation &+= 1 }
+    let expectedGen = generation
+    let task = Task<ModelStorageSnapshot, Never> { [weak self] in
+      let scanned = await Task.detached(priority: .utility) {
+        ModelLibrary.scanSnapshot()
+      }.value
+      if let self, self.generation == expectedGen {
+        self.snapshot = scanned
+        self.inFlightTask = nil
+      }
+      return scanned
+    }
+    inFlightTask = task
+    return task
+  }
 }
 
 private struct HubSnapshot: Decodable {

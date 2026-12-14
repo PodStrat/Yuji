@@ -12,7 +12,7 @@ struct ClipboardError: LocalizedError {
   var errorDescription: String? { message }
 }
 
-struct ClipboardEntry: Identifiable, Equatable {
+struct ClipboardEntry: Identifiable, Equatable, Sendable {
   let id: Int64
   let createdAt: Date
   let updatedAt: Date
@@ -96,19 +96,19 @@ struct ClipboardPayloadItem: Equatable {
 }
 
 @MainActor final class ClipboardStore: ObservableObject {
-  private static let applicationSupport = FileManager.default.urls(
+  nonisolated private static let applicationSupport = FileManager.default.urls(
     for: .applicationSupportDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("Yuji", isDirectory: true)
-  static let defaultDatabaseURL = versionedDatabaseURL(in: applicationSupport)
+  nonisolated static let defaultDatabaseURL = versionedDatabaseURL(in: applicationSupport)
 
-  static func versionedDatabaseURL(in support: URL) -> URL {
+  nonisolated static func versionedDatabaseURL(in support: URL) -> URL {
     support.appendingPathComponent("ClipboardHistory-v2", isDirectory: true)
       .appendingPathComponent("Clipboard.sqlite")
   }
 
   // v1.0.18 prunes its own database on startup. Never let it open the expanded history.
   // Publish the new directory only after both the SQLite snapshot and its blobs are present.
-  static func migrateLegacyClipboard(in support: URL) throws {
+  nonisolated static func migrateLegacyClipboard(in support: URL) throws {
     let fm = FileManager.default
     let legacy = support.appendingPathComponent("Clipboard.sqlite")
     let target = versionedDatabaseURL(in: support)
@@ -181,121 +181,72 @@ struct ClipboardPayloadItem: Equatable {
     }
   }
 
-  static let inlineThresholdBytes = 65_536
+  nonisolated static let inlineThresholdBytes = 65_536
 
   @Published private(set) var entries: [ClipboardEntry] = []
+  @Published private(set) var thumbnailRevision: UInt64 = 0
   @Published var storageError: String?
   nonisolated static let historyLimit = 10
   nonisolated static let historyLimitOptions = [5, historyLimit, 25, 50, 100]
-  private(set) var maxEntries: Int
+  var maxEntries: Int { engine.currentMaxEntries }
 
-  let databaseURL: URL
-  let blobsDirectory: URL
-  private var db: OpaquePointer?
+  var databaseURL: URL { engine.databaseURL }
+  var blobsDirectory: URL { engine.blobsDirectory }
+  private let engine: StorageEngine
   private let thumbnailCache = NSCache<NSString, NSImage>()
+  private var loadingThumbnailKeys: Set<String> = []
+  private var lastAppliedSequence: UInt64 = 0
 
   init(at customURL: URL? = nil, maxEntries: Int = ClipboardStore.historyLimit) {
     let url = customURL ?? Self.defaultDatabaseURL
-    self.databaseURL = url
-    self.blobsDirectory = url.deletingLastPathComponent().appendingPathComponent(
+    let blobs = url.deletingLastPathComponent().appendingPathComponent(
       "ClipboardBlobs", isDirectory: true)
-    self.maxEntries = Self.historyLimitOptions.contains(maxEntries) ? maxEntries : Self.historyLimit
+    let clamped = Self.historyLimitOptions.contains(maxEntries) ? maxEntries : Self.historyLimit
+    self.engine = StorageEngine(databaseURL: url, blobsDirectory: blobs, maxEntries: clamped)
     thumbnailCache.countLimit = 120
 
-    do {
-      if customURL == nil {
-        do { try Self.migrateLegacyClipboard(in: Self.applicationSupport) }
-        catch { NSLog("旧版剪贴板迁移失败，保留原库并启用新库。%@", error.localizedDescription) }
-      }
-      try FileManager.default.createDirectory(
-        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try FileManager.default.createDirectory(
-        at: blobsDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-      if !FileManager.default.fileExists(atPath: url.path) {
-        guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-          throw ClipboardError("无法创建剪贴板数据库。")
-        }
-      }
-      guard sqlite3_open(url.path, &db) == SQLITE_OK else {
-        throw ClipboardError("无法打开剪贴板数据库。")
-      }
-      sqlite3_busy_timeout(db, 1000)
-      try execute("PRAGMA journal_mode = WAL")
-      try execute("PRAGMA foreign_keys = ON")
-      try execute("PRAGMA secure_delete = ON")
-      try createSchema()
-      try pruneIfNeeded()
-    } catch {
-      storageError = error.localizedDescription
+    engine.onPublish = { [weak self] state in
+      self?.applyEngineState(state)
     }
+
+    let initial = engine.initialize(runLegacyMigration: customURL == nil)
+    applyEngineState(initial)
   }
 
-  deinit {
-    if let db { sqlite3_close(db) }
+  private func applyEngineState(_ state: StorageEngine.SnapshotState) {
+    guard state.generation == engine.currentGeneration else { return }
+    guard state.sequence >= lastAppliedSequence else { return }
+    lastAppliedSequence = state.sequence
+    for key in state.removedBlobs {
+      thumbnailCache.removeObject(forKey: key as NSString)
+    }
+    if storageError != state.error { storageError = state.error }
+    if entries != state.entries { entries = state.entries }
   }
 
-  private func createSchema() throws {
-    try execute(
-      """
-      CREATE TABLE IF NOT EXISTS clipboard_entries (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        created_at REAL NOT NULL,
-        updated_at REAL NOT NULL,
-        pinned INTEGER NOT NULL DEFAULT 0,
-        origin_kind TEXT NOT NULL,
-        voice_mode TEXT,
-        voice_skill TEXT,
-        recognition_id INTEGER,
-        source_bundle_id TEXT NOT NULL DEFAULT '',
-        source_app_name TEXT NOT NULL DEFAULT '',
-        platform_id TEXT NOT NULL DEFAULT '',
-        platform_name TEXT NOT NULL DEFAULT '',
-        source_url TEXT,
-        window_title TEXT,
-        target_app_name TEXT,
-        content_kind TEXT NOT NULL,
-        format_label TEXT NOT NULL DEFAULT '',
-        format_tags TEXT NOT NULL DEFAULT '[]',
-        plain_text TEXT NOT NULL DEFAULT '',
-        preview_title TEXT NOT NULL DEFAULT '',
-        item_count INTEGER NOT NULL DEFAULT 1,
-        representation_count INTEGER NOT NULL DEFAULT 1,
-        total_bytes INTEGER NOT NULL DEFAULT 0,
-        content_hash TEXT NOT NULL,
-        thumbnail_blob TEXT
-      )
-      """)
-    try execute(
-      """
-      CREATE TABLE IF NOT EXISTS clipboard_representations (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        entry_id INTEGER NOT NULL REFERENCES clipboard_entries(id) ON DELETE CASCADE,
-        item_index INTEGER NOT NULL,
-        type_order INTEGER NOT NULL,
-        uti TEXT NOT NULL,
-        byte_size INTEGER NOT NULL,
-        inline_data BLOB,
-        blob_key TEXT
-      )
-      """)
-    try execute(
-      "CREATE INDEX IF NOT EXISTS idx_clipboard_order ON clipboard_entries(pinned DESC, updated_at DESC, id DESC)"
-    )
-    try execute(
-      "CREATE INDEX IF NOT EXISTS idx_clipboard_hash ON clipboard_entries(content_hash)"
-    )
-    try execute(
-      "CREATE INDEX IF NOT EXISTS idx_clipboard_origin ON clipboard_entries(origin_kind)"
-    )
-    try execute(
-      "CREATE INDEX IF NOT EXISTS idx_clipboard_platform ON clipboard_entries(platform_id)"
-    )
-    try execute(
-      "CREATE INDEX IF NOT EXISTS idx_clipboard_recognition ON clipboard_entries(recognition_id)"
-    )
-    try execute(
-      "CREATE INDEX IF NOT EXISTS idx_clipboard_reps_entry ON clipboard_representations(entry_id, item_index, type_order)"
-    )
+  func enqueueSystemCopy(_ snapshot: ClipboardCaptureSnapshot) {
+    engine.enqueueSystemSnapshot(snapshot)
+  }
+
+  func enqueueVoiceEntry(
+    text: String,
+    mode: VoiceMode,
+    targetAppName: String,
+    recognitionID: Int64?
+  ) {
+    engine.enqueueVoiceEntry(
+      text: text, modeRaw: mode.rawValue, modeTitle: mode.title,
+      targetAppName: targetAppName, recognitionID: recognitionID)
+  }
+
+  func enqueueUpdateVoiceEntry(recognitionID: Int64, correctedText: String) {
+    engine.enqueueUpdateVoiceEntry(recognitionID: recognitionID, correctedText: correctedText)
+  }
+
+  func waitForIdle() async {
+    await engine.waitUntilDrained()
+    let latest = await engine.readLatestState()
+    applyEngineState(latest)
   }
 
   // MARK: - Save & Update
@@ -307,88 +258,17 @@ struct ClipboardPayloadItem: Equatable {
     windowTitle: String?,
     thumbnailData: Data?
   ) -> ClipboardEntry? {
-    let flat = items.flatMap { $0 }
-    guard !flat.isEmpty else { return nil }
+    let outcome = engine.saveSystemCopySync(
+      items: items, analysis: analysis, windowTitle: windowTitle, thumbnailData: thumbnailData)
+    applyEngineState(outcome.state)
+    return outcome.entryID.flatMap { id in entries.first { $0.id == id } }
+  }
 
-    let hash = computeContentHash(originKind: .system, items: items)
-    let nowTs = Date().timeIntervalSince1970
-
-    do {
-      if let existing = try findExistingSystemEntry(hash: hash) {
-        let nextPlatformID =
-          (existing.platformID.isEmpty || existing.platformID == "unknown")
-          ? analysis.platformID : existing.platformID
-        let nextPlatformName =
-          (existing.platformName.isEmpty || existing.platformName == "未知应用")
-          ? analysis.platformName : existing.platformName
-        let nextBundleID =
-          existing.sourceBundleID.isEmpty ? analysis.sourceBundleID : existing.sourceBundleID
-        let nextAppName =
-          existing.sourceAppName.isEmpty ? analysis.sourceAppName : existing.sourceAppName
-        let nextSourceURL = existing.sourceURL ?? analysis.sourceURL
-        let nextWindowTitle = existing.windowTitle ?? windowTitle
-        var nextThumb = existing.thumbnailBlob
-        if nextThumb == nil, let thumbnailData {
-          nextThumb = try writeBlob(thumbnailData, prefix: "thumb_")
-        }
-
-        try execute(
-          """
-          UPDATE clipboard_entries
-          SET updated_at = ?, source_bundle_id = ?, source_app_name = ?,
-              platform_id = ?, platform_name = ?, source_url = ?, window_title = ?,
-              thumbnail_blob = ?
-          WHERE id = ?
-          """,
-          [
-            .double(nowTs), .text(nextBundleID), .text(nextAppName),
-            .text(nextPlatformID), .text(nextPlatformName),
-            .optionalText(nextSourceURL), .optionalText(nextWindowTitle),
-            .optionalText(nextThumb), .int64(existing.id),
-          ])
-        reload()
-        return entries.first { $0.id == existing.id }
-      }
-
-      let totalBytes = flat.reduce(0) { $0 + $1.data.count }
-      let tagsJSON = encodeTags(analysis.formatTags)
-      let thumbKey = try thumbnailData.map { try writeBlob($0, prefix: "thumb_") }
-
-      try execute("BEGIN IMMEDIATE")
-      do {
-        try execute(
-          """
-          INSERT INTO clipboard_entries(
-            created_at, updated_at, pinned, origin_kind, voice_mode, voice_skill, recognition_id,
-            source_bundle_id, source_app_name, platform_id, platform_name, source_url, window_title,
-            target_app_name, content_kind, format_label, format_tags, plain_text, preview_title,
-            item_count, representation_count, total_bytes, content_hash, thumbnail_blob
-          ) VALUES(?,?,0,'system',NULL,NULL,NULL,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?)
-          """,
-          [
-            .double(nowTs), .double(nowTs),
-            .text(analysis.sourceBundleID), .text(analysis.sourceAppName),
-            .text(analysis.platformID), .text(analysis.platformName),
-            .optionalText(analysis.sourceURL), .optionalText(windowTitle),
-            .text(analysis.contentKind.rawValue), .text(analysis.formatLabel), .text(tagsJSON),
-            .text(analysis.plainText), .text(analysis.previewTitle),
-            .int64(Int64(items.count)), .int64(Int64(flat.count)),
-            .int64(Int64(totalBytes)), .text(hash), .optionalText(thumbKey),
-          ])
-        let entryID = sqlite3_last_insert_rowid(db)
-        try insertRepresentations(entryID: entryID, items: items)
-        try execute("COMMIT")
-        try pruneIfNeeded(collectBlobs: true)
-        reload()
-        return entries.first { $0.id == entryID }
-      } catch {
-        try? execute("ROLLBACK")
-        throw error
-      }
-    } catch {
-      storageError = error.localizedDescription
-      return nil
-    }
+  @discardableResult
+  func saveSystemCopySnapshotSync(_ snapshot: ClipboardCaptureSnapshot) -> ClipboardEntry? {
+    let outcome = engine.saveSystemCopySnapshotSync(snapshot)
+    applyEngineState(outcome.state)
+    return outcome.entryID.flatMap { id in entries.first { $0.id == id } }
   }
 
   @discardableResult
@@ -399,128 +279,33 @@ struct ClipboardPayloadItem: Equatable {
     targetAppName: String,
     recognitionID: Int64?
   ) -> ClipboardEntry? {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return nil }
-
-    let data = Data(text.utf8)
-    let rep = CapturedRepresentation(
-      itemIndex: 0, typeOrder: 0, uti: "public.utf8-plain-text", data: data)
-    let items = [[rep]]
-    let hash = computeContentHash(originKind: .voice, items: items)
-    let nowTs = Date().timeIntervalSince1970
-    let formatLabel = mode == .rewrite ? mode.title : "语音\(mode.title)"
-    let formatTags = [formatLabel, "纯文本"]
-    let previewTitle = ClipboardPlatformDetector.makePreviewTitle(from: text, fallback: formatLabel)
-
-    do {
-      if let existing = try findExistingVoiceEntry(
-        hash: hash, mode: mode.rawValue)
-      {
-        try execute(
-          """
-          UPDATE clipboard_entries
-          SET updated_at = ?, recognition_id = COALESCE(?, recognition_id),
-              target_app_name = CASE WHEN ? != '' THEN ? ELSE target_app_name END
-          WHERE id = ?
-          """,
-          [
-            .double(nowTs), .optionalInt64(recognitionID),
-            .text(targetAppName), .text(targetAppName), .int64(existing.id),
-          ])
-        reload()
-        return entries.first { $0.id == existing.id }
-      }
-
-      try execute("BEGIN IMMEDIATE")
-      do {
-        try execute(
-          """
-          INSERT INTO clipboard_entries(
-            created_at, updated_at, pinned, origin_kind, voice_mode, voice_skill, recognition_id,
-            source_bundle_id, source_app_name, platform_id, platform_name, source_url, window_title,
-            target_app_name, content_kind, format_label, format_tags, plain_text, preview_title,
-            item_count, representation_count, total_bytes, content_hash, thumbnail_blob
-          ) VALUES(?,?,0,'voice',?,NULL,?,'local.yuji.voice','语记','yuji','语记',NULL,NULL,?, 'text', ?,?,?,?, 1, 1, ?, ?, NULL)
-          """,
-          [
-            .double(nowTs), .double(nowTs),
-            .text(mode.rawValue), .optionalInt64(recognitionID),
-            .optionalText(targetAppName.isEmpty ? nil : targetAppName),
-            .text(formatLabel), .text(encodeTags(formatTags)),
-            .text(text), .text(previewTitle),
-            .int64(Int64(data.count)), .text(hash),
-          ])
-        let entryID = sqlite3_last_insert_rowid(db)
-        try insertRepresentations(entryID: entryID, items: items)
-        try execute("COMMIT")
-        try pruneIfNeeded(collectBlobs: true)
-        reload()
-        return entries.first { $0.id == entryID }
-      } catch {
-        try? execute("ROLLBACK")
-        throw error
-      }
-    } catch {
-      storageError = error.localizedDescription
-      return nil
-    }
+    let outcome = engine.saveVoiceEntrySync(
+      text: text, modeRaw: mode.rawValue, modeTitle: mode.title,
+      targetAppName: targetAppName, recognitionID: recognitionID)
+    applyEngineState(outcome.state)
+    return outcome.entryID.flatMap { id in entries.first { $0.id == id } }
   }
 
   func updateVoiceEntry(recognitionID: Int64, correctedText: String) {
-    let trimmed = correctedText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
-
-    do {
-      var entryID: Int64?
-      var formatLabel = "语音听写"
-      try query(
-        "SELECT id, format_label FROM clipboard_entries WHERE recognition_id = ? LIMIT 1",
-        [.int64(recognitionID)]
-      ) { stmt in
-        entryID = sqlite3_column_int64(stmt, 0)
-        if let cStr = sqlite3_column_text(stmt, 1) { formatLabel = String(cString: cStr) }
-      }
-      guard let entryID else { return }
-
-      let data = Data(correctedText.utf8)
-      let rep = CapturedRepresentation(
-        itemIndex: 0, typeOrder: 0, uti: "public.utf8-plain-text", data: data)
-      let newHash = computeContentHash(originKind: .voice, items: [[rep]])
-      let previewTitle = ClipboardPlatformDetector.makePreviewTitle(
-        from: correctedText, fallback: formatLabel)
-      let nowTs = Date().timeIntervalSince1970
-
-      try execute("BEGIN IMMEDIATE")
-      do {
-        try execute(
-          """
-          UPDATE clipboard_entries
-          SET updated_at = ?, plain_text = ?, preview_title = ?, total_bytes = ?, content_hash = ?
-          WHERE id = ?
-          """,
-          [
-            .double(nowTs), .text(correctedText), .text(previewTitle),
-            .int64(Int64(data.count)), .text(newHash), .int64(entryID),
-          ])
-        try execute("DELETE FROM clipboard_representations WHERE entry_id = ?", [.int64(entryID)])
-        try insertRepresentations(entryID: entryID, items: [[rep]])
-        try execute("COMMIT")
-        garbageCollectBlobs()
-        reload()
-      } catch {
-        try? execute("ROLLBACK")
-        throw error
-      }
-    } catch {
-      storageError = error.localizedDescription
-    }
+    let state = engine.updateVoiceEntrySync(recognitionID: recognitionID, correctedText: correctedText)
+    applyEngineState(state)
   }
 
   // MARK: - Reads & Previews
 
   func loadPayload(for entryID: Int64) -> [ClipboardPayloadItem] {
-    do { return try Self.loadPayload(db, entryID, blobsDirectory: blobsDirectory) }
-    catch { storageError = error.localizedDescription; return [] }
+    do {
+      var reader: OpaquePointer?
+      defer { if let reader { sqlite3_close(reader) } }
+      guard sqlite3_open_v2(databaseURL.path, &reader, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+        throw ClipboardError("无法读取剪贴板内容。")
+      }
+      sqlite3_busy_timeout(reader, 1000)
+      return try Self.loadPayload(reader, entryID, blobsDirectory: blobsDirectory)
+    } catch {
+      storageError = error.localizedDescription
+      return []
+    }
   }
 
   private nonisolated static func loadPayload(_ db: OpaquePointer?, _ entryID: Int64, blobsDirectory: URL) throws -> [ClipboardPayloadItem] {
@@ -577,6 +362,29 @@ struct ClipboardPayloadItem: Equatable {
         ))
     }
     return infos
+  }
+
+  func cachedThumbnail(for entry: ClipboardEntry) -> NSImage? {
+    guard let key = entry.thumbnailBlob else { return nil }
+    return thumbnailCache.object(forKey: key as NSString)
+  }
+
+  func requestThumbnail(for entry: ClipboardEntry) {
+    guard let key = entry.thumbnailBlob else { return }
+    if thumbnailCache.object(forKey: key as NSString) != nil { return }
+    guard loadingThumbnailKeys.insert(key).inserted else { return }
+    let url = blobsDirectory.appendingPathComponent(key)
+    Task { @MainActor [weak self] in
+      let image = await Task.detached(priority: .utility) {
+        NSImage(contentsOf: url)
+      }.value
+      guard let self else { return }
+      self.loadingThumbnailKeys.remove(key)
+      if let image {
+        self.thumbnailCache.setObject(image, forKey: key as NSString)
+        self.thumbnailRevision &+= 1
+      }
+    }
   }
 
   func loadThumbnail(for entry: ClipboardEntry) -> NSImage? {
@@ -665,96 +473,31 @@ struct ClipboardPayloadItem: Equatable {
   // MARK: - Management
 
   func touch(_ id: Int64) {
-    do {
-      try execute(
-        "UPDATE clipboard_entries SET updated_at = ? WHERE id = ?",
-        [.double(Date().timeIntervalSince1970), .int64(id)])
-      reload()
-    } catch {
-      storageError = error.localizedDescription
-    }
+    applyEngineState(engine.touchSync(id))
   }
 
   func togglePin(_ id: Int64) {
-    do {
-      try execute(
-        "UPDATE clipboard_entries SET pinned = CASE WHEN pinned = 0 THEN 1 ELSE 0 END WHERE id = ?",
-        [.int64(id)])
-      reload()
-    } catch {
-      storageError = error.localizedDescription
-    }
+    applyEngineState(engine.togglePinSync(id))
   }
 
   func delete(_ id: Int64) {
-    do {
-      try execute("DELETE FROM clipboard_entries WHERE id = ?", [.int64(id)])
-      garbageCollectBlobs()
-      reload()
-    } catch {
-      storageError = error.localizedDescription
-    }
+    applyEngineState(engine.deleteSync(id))
   }
 
   func clearAll() {
-    do {
-      try execute("DELETE FROM clipboard_entries")
-      try? execute("PRAGMA wal_checkpoint(TRUNCATE)")
-      garbageCollectBlobs()
-      reload()
-    } catch {
-      storageError = error.localizedDescription
-    }
+    thumbnailCache.removeAllObjects()
+    loadingThumbnailKeys.removeAll()
+    let state = engine.clearAllSync()
+    applyEngineState(state)
   }
 
   func setHistoryLimit(_ limit: Int) throws {
-    guard Self.historyLimitOptions.contains(limit), limit != maxEntries else { return }
-    if limit < maxEntries {
-      try pruneIfNeeded(limit: limit)
-    }
-    maxEntries = limit
-  }
-
-  private func pruneIfNeeded(collectBlobs: Bool = true, limit: Int? = nil) throws {
-    try execute(
-      """
-      DELETE FROM clipboard_entries
-      WHERE id NOT IN (
-        SELECT id FROM clipboard_entries
-        ORDER BY updated_at DESC, id DESC
-        LIMIT ?
-      )
-      """,
-      [.int64(Int64(limit ?? maxEntries))])
-    if collectBlobs { garbageCollectBlobs() }
-    reload()
+    let state = try engine.setHistoryLimitSync(limit)
+    applyEngineState(state)
   }
 
   func garbageCollectBlobs() {
-    var referenced = Set<String>()
-    do {
-      try query(
-        "SELECT DISTINCT blob_key FROM clipboard_representations WHERE blob_key IS NOT NULL"
-      ) { stmt in
-        if let s = sqlite3_column_text(stmt, 0) { referenced.insert(String(cString: s)) }
-      }
-      try query(
-        "SELECT DISTINCT thumbnail_blob FROM clipboard_entries WHERE thumbnail_blob IS NOT NULL"
-      ) { stmt in
-        if let s = sqlite3_column_text(stmt, 0) { referenced.insert(String(cString: s)) }
-      }
-    } catch {
-      // Never discard files without a complete list of live references.
-      storageError = error.localizedDescription
-      return
-    }
-    guard let files = try? FileManager.default.contentsOfDirectory(
-      at: blobsDirectory, includingPropertiesForKeys: nil)
-    else { return }
-    for file in files where !referenced.contains(file.lastPathComponent) {
-      try? FileManager.default.removeItem(at: file)
-      thumbnailCache.removeObject(forKey: file.lastPathComponent as NSString)
-    }
+    applyEngineState(engine.garbageCollectBlobsSync())
   }
 
   func totalStorageBytes() async -> Int64 {
@@ -803,28 +546,10 @@ struct ClipboardPayloadItem: Equatable {
   // MARK: - Internal SQLite Helpers
 
   func reload() {
-    var list: [ClipboardEntry] = []
-    do {
-      try query(
-        """
-        SELECT id, created_at, updated_at, pinned, origin_kind, voice_mode, voice_skill, recognition_id,
-               source_bundle_id, source_app_name, platform_id, platform_name, source_url, window_title,
-               target_app_name, content_kind, format_label, format_tags, plain_text, preview_title,
-               item_count, representation_count, total_bytes, content_hash, thumbnail_blob
-        FROM clipboard_entries
-        ORDER BY pinned DESC, updated_at DESC, id DESC
-        """
-      ) { stmt in
-        list.append(Self.decodeEntry(stmt))
-      }
-      if storageError != nil { storageError = nil }
-      entries = list
-    } catch {
-      storageError = error.localizedDescription
-    }
+    applyEngineState(engine.reloadSync())
   }
 
-  private static func decodeEntry(_ stmt: OpaquePointer) -> ClipboardEntry {
+  private nonisolated static func decodeEntry(_ stmt: OpaquePointer) -> ClipboardEntry {
     func text(_ idx: Int32) -> String {
       sqlite3_column_text(stmt, idx).map { String(cString: $0) } ?? ""
     }
@@ -866,88 +591,7 @@ struct ClipboardPayloadItem: Equatable {
     )
   }
 
-  private func findExistingSystemEntry(hash: String) throws -> ClipboardEntry? {
-    var found: ClipboardEntry?
-    try query(
-      """
-      SELECT id, created_at, updated_at, pinned, origin_kind, voice_mode, voice_skill, recognition_id,
-             source_bundle_id, source_app_name, platform_id, platform_name, source_url, window_title,
-             target_app_name, content_kind, format_label, format_tags, plain_text, preview_title,
-             item_count, representation_count, total_bytes, content_hash, thumbnail_blob
-      FROM clipboard_entries
-      WHERE content_hash = ? AND origin_kind = 'system'
-      ORDER BY id DESC LIMIT 1
-      """,
-      [.text(hash)]
-    ) { stmt in
-      found = Self.decodeEntry(stmt)
-    }
-    return found
-  }
-
-  private func findExistingVoiceEntry(hash: String, mode: String) throws -> ClipboardEntry? {
-    var found: ClipboardEntry?
-    try query(
-      """
-      SELECT id, created_at, updated_at, pinned, origin_kind, voice_mode, voice_skill, recognition_id,
-             source_bundle_id, source_app_name, platform_id, platform_name, source_url, window_title,
-             target_app_name, content_kind, format_label, format_tags, plain_text, preview_title,
-             item_count, representation_count, total_bytes, content_hash, thumbnail_blob
-      FROM clipboard_entries
-      WHERE content_hash = ? AND origin_kind = 'voice'
-        AND COALESCE(voice_mode, '') = ? AND COALESCE(voice_skill, '') = ''
-      ORDER BY id DESC LIMIT 1
-      """,
-      [.text(hash), .text(mode)]
-    ) { stmt in
-      found = Self.decodeEntry(stmt)
-    }
-    return found
-  }
-
-  private func insertRepresentations(entryID: Int64, items: [[CapturedRepresentation]]) throws {
-    for group in items {
-      for rep in group {
-        if rep.data.count <= Self.inlineThresholdBytes {
-          try execute(
-            """
-            INSERT INTO clipboard_representations(
-              entry_id, item_index, type_order, uti, byte_size, inline_data, blob_key
-            ) VALUES(?,?,?,?,?,?,NULL)
-            """,
-            [
-              .int64(entryID), .int64(Int64(rep.itemIndex)), .int64(Int64(rep.typeOrder)),
-              .text(rep.uti), .int64(Int64(rep.data.count)), .blob(rep.data),
-            ])
-        } else {
-          let key = try writeBlob(rep.data)
-          try execute(
-            """
-            INSERT INTO clipboard_representations(
-              entry_id, item_index, type_order, uti, byte_size, inline_data, blob_key
-            ) VALUES(?,?,?,?,?,NULL,?)
-            """,
-            [
-              .int64(entryID), .int64(Int64(rep.itemIndex)), .int64(Int64(rep.typeOrder)),
-              .text(rep.uti), .int64(Int64(rep.data.count)), .text(key),
-            ])
-        }
-      }
-    }
-  }
-
-  private func writeBlob(_ data: Data, prefix: String = "") throws -> String {
-    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    let ext = prefix.isEmpty ? "blob" : "png"
-    let filename = "\(prefix)\(digest).\(ext)"
-    let url = blobsDirectory.appendingPathComponent(filename)
-    if !FileManager.default.fileExists(atPath: url.path) {
-      try data.write(to: url, options: .atomic)
-    }
-    return filename
-  }
-
-  private func computeContentHash(
+  private nonisolated static func computeContentHash(
     originKind: ClipboardOriginKind, items: [[CapturedRepresentation]]
   ) -> String {
     var hasher = SHA256()
@@ -969,11 +613,11 @@ struct ClipboardPayloadItem: Equatable {
     return hasher.finalize().map { String(format: "%02x", $0) }.joined()
   }
 
-  private func encodeTags(_ tags: [String]) -> String {
+  private nonisolated static func encodeTags(_ tags: [String]) -> String {
     (try? String(data: JSONEncoder().encode(tags), encoding: .utf8)) ?? "[]"
   }
 
-  private enum SQLParam {
+  fileprivate enum SQLParam {
     case text(String)
     case optionalText(String?)
     case int64(Int64)
@@ -982,14 +626,8 @@ struct ClipboardPayloadItem: Equatable {
     case blob(Data)
   }
 
-  private func query(
-    _ sql: String, _ params: [SQLParam] = [], _ onRow: ((OpaquePointer) -> Void)? = nil
-  ) throws {
-    try Self.query(db, sql, params, onRow)
-  }
-
   private nonisolated static func query(_ db: OpaquePointer?, _ sql: String,
-    _ params: [SQLParam], _ onRow: ((OpaquePointer) -> Void)?
+    _ params: [SQLParam] = [], _ onRow: ((OpaquePointer) -> Void)? = nil
   ) throws {
     var stmt: OpaquePointer?
     guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -1035,8 +673,891 @@ struct ClipboardPayloadItem: Equatable {
     }
   }
 
-  private func execute(_ sql: String, _ params: [SQLParam] = []) throws {
-    try query(sql, params)
+  private final class StorageEngine: @unchecked Sendable {
+    struct SnapshotState: Sendable {
+      let entries: [ClipboardEntry]
+      let removedBlobs: [String]
+      let error: String?
+      let generation: UInt64
+      let sequence: UInt64
+    }
+
+    private enum PendingOp: Sendable {
+      case systemSnapshot(generation: UInt64, snapshot: ClipboardCaptureSnapshot)
+      case voiceEntry(
+        generation: UInt64, text: String, modeRaw: String, modeTitle: String,
+        targetAppName: String, recognitionID: Int64?)
+      case updateVoiceEntry(generation: UInt64, recognitionID: Int64, correctedText: String)
+
+      var isSystemSnapshot: Bool {
+        if case .systemSnapshot = self { return true }
+        return false
+      }
+    }
+
+    let databaseURL: URL
+    let blobsDirectory: URL
+    private let queue = DispatchQueue(label: "local.yuji.clipboard.storage", qos: .utility)
+    private let lock = NSLock()
+    private var db: OpaquePointer?
+    private var maxEntries: Int
+    private var generation: UInt64 = 0
+    private var sequence: UInt64 = 0
+    private var pendingOps: [PendingOp] = []
+    private var workerScheduled = false
+    private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    private var lastError: String?
+    private let maxPendingSystemSnapshots = 3
+    var onPublish: (@MainActor (SnapshotState) -> Void)?
+
+    init(databaseURL: URL, blobsDirectory: URL, maxEntries: Int) {
+      self.databaseURL = databaseURL
+      self.blobsDirectory = blobsDirectory
+      self.maxEntries = maxEntries
+    }
+
+    deinit {
+      let handle = queue.sync { () -> OpaquePointer? in
+        let old = db
+        db = nil
+        return old
+      }
+      if let handle { sqlite3_close(handle) }
+    }
+
+    var currentMaxEntries: Int {
+      lock.lock()
+      defer { lock.unlock() }
+      return maxEntries
+    }
+
+    var currentGeneration: UInt64 {
+      lock.lock()
+      defer { lock.unlock() }
+      return generation
+    }
+
+    private func nextSequence() -> UInt64 {
+      lock.lock()
+      sequence &+= 1
+      let seq = sequence
+      lock.unlock()
+      return seq
+    }
+
+    private func makeState(removedBlobs: [String] = []) -> SnapshotState {
+      do {
+        let list = try fetchAllEntries()
+        lastError = nil
+        return SnapshotState(
+          entries: list, removedBlobs: removedBlobs, error: nil,
+          generation: currentGeneration, sequence: nextSequence())
+      } catch {
+        lastError = error.localizedDescription
+        return SnapshotState(
+          entries: [], removedBlobs: removedBlobs, error: lastError,
+          generation: currentGeneration, sequence: nextSequence())
+      }
+    }
+
+    func initialize(runLegacyMigration: Bool) -> SnapshotState {
+      queue.sync {
+        do {
+          if runLegacyMigration {
+            do { try ClipboardStore.migrateLegacyClipboard(in: ClipboardStore.applicationSupport) }
+            catch { NSLog("旧版剪贴板迁移失败，保留原库并启用新库。%@", error.localizedDescription) }
+          }
+          try FileManager.default.createDirectory(
+            at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+          try FileManager.default.createDirectory(
+            at: blobsDirectory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+          if !FileManager.default.fileExists(atPath: databaseURL.path) {
+            guard FileManager.default.createFile(
+              atPath: databaseURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            else {
+              throw ClipboardError("无法创建剪贴板数据库。")
+            }
+          }
+          guard sqlite3_open(databaseURL.path, &db) == SQLITE_OK else {
+            throw ClipboardError("无法打开剪贴板数据库。")
+          }
+          sqlite3_busy_timeout(db, 1000)
+          try execute("PRAGMA journal_mode = WAL")
+          try execute("PRAGMA foreign_keys = ON")
+          try execute("PRAGMA secure_delete = ON")
+          try createSchema()
+          _ = try pruneIfNeeded(collectBlobs: true)
+          return makeState()
+        } catch {
+          lastError = error.localizedDescription
+          return SnapshotState(
+            entries: [], removedBlobs: [], error: lastError,
+            generation: currentGeneration, sequence: nextSequence())
+        }
+      }
+    }
+
+    func enqueueSystemSnapshot(_ snapshot: ClipboardCaptureSnapshot) {
+      lock.lock()
+      let gen = generation
+      var systemCount = pendingOps.reduce(0) { $0 + ($1.isSystemSnapshot ? 1 : 0) }
+      while systemCount >= maxPendingSystemSnapshots {
+        if let firstIdx = pendingOps.firstIndex(where: \.isSystemSnapshot) {
+          pendingOps.remove(at: firstIdx)
+          systemCount -= 1
+        } else {
+          break
+        }
+      }
+      pendingOps.append(.systemSnapshot(generation: gen, snapshot: snapshot))
+      scheduleWorkerIfNeededLocked()
+      lock.unlock()
+    }
+
+    func enqueueVoiceEntry(
+      text: String, modeRaw: String, modeTitle: String,
+      targetAppName: String, recognitionID: Int64?
+    ) {
+      lock.lock()
+      pendingOps.append(
+        .voiceEntry(
+          generation: generation, text: text, modeRaw: modeRaw, modeTitle: modeTitle,
+          targetAppName: targetAppName, recognitionID: recognitionID))
+      scheduleWorkerIfNeededLocked()
+      lock.unlock()
+    }
+
+    func enqueueUpdateVoiceEntry(recognitionID: Int64, correctedText: String) {
+      lock.lock()
+      pendingOps.append(
+        .updateVoiceEntry(
+          generation: generation, recognitionID: recognitionID, correctedText: correctedText))
+      scheduleWorkerIfNeededLocked()
+      lock.unlock()
+    }
+
+    private func scheduleWorkerIfNeededLocked() {
+      guard !workerScheduled else { return }
+      workerScheduled = true
+      queue.async { [weak self] in
+        self?.drainQueue()
+      }
+    }
+
+    func waitUntilDrained() async {
+      await withCheckedContinuation { continuation in
+        lock.lock()
+        if pendingOps.isEmpty && !workerScheduled {
+          lock.unlock()
+          continuation.resume()
+          return
+        }
+        idleWaiters.append(continuation)
+        lock.unlock()
+      }
+    }
+
+    func readLatestState() async -> SnapshotState {
+      await withCheckedContinuation { continuation in
+        queue.async { [self] in
+          continuation.resume(returning: makeState())
+        }
+      }
+    }
+
+    private func drainQueue() {
+      var removed: [String] = []
+      var waitersToResume: [CheckedContinuation<Void, Never>] = []
+      while true {
+        lock.lock()
+        if pendingOps.isEmpty {
+          workerScheduled = false
+          waitersToResume = idleWaiters
+          idleWaiters.removeAll()
+          lock.unlock()
+          break
+        }
+        let op = pendingOps.removeFirst()
+        let activeGen = generation
+        lock.unlock()
+
+        switch op {
+        case .systemSnapshot(let opGen, let snapshot):
+          guard opGen == activeGen else { continue }
+          let res = performSaveSystemCopySnapshot(snapshot)
+          removed.append(contentsOf: res.removedBlobs)
+        case .voiceEntry(let opGen, let text, let modeRaw, let modeTitle, let targetAppName, let recognitionID):
+          guard opGen == activeGen else { continue }
+          let res = performSaveVoiceEntry(
+            text: text, modeRaw: modeRaw, modeTitle: modeTitle,
+            targetAppName: targetAppName, recognitionID: recognitionID)
+          removed.append(contentsOf: res.removedBlobs)
+        case .updateVoiceEntry(let opGen, let recognitionID, let correctedText):
+          guard opGen == activeGen else { continue }
+          removed.append(contentsOf: performUpdateVoiceEntry(
+            recognitionID: recognitionID, correctedText: correctedText))
+        }
+      }
+
+      let state = makeState(removedBlobs: removed)
+      if let publish = onPublish {
+        Task { @MainActor in
+          publish(state)
+        }
+      }
+      for waiter in waitersToResume {
+        waiter.resume()
+      }
+    }
+
+    func saveSystemCopySync(
+      items: [[CapturedRepresentation]],
+      analysis: PlatformAnalysis,
+      windowTitle: String?,
+      thumbnailData: Data?
+    ) -> (entryID: Int64?, state: SnapshotState) {
+      queue.sync {
+        let res = performSaveSystemCopy(
+          items: items, analysis: analysis, windowTitle: windowTitle, thumbnailData: thumbnailData)
+        return (res.entryID, makeState(removedBlobs: res.removedBlobs))
+      }
+    }
+
+    func saveSystemCopySnapshotSync(
+      _ snapshot: ClipboardCaptureSnapshot
+    ) -> (entryID: Int64?, state: SnapshotState) {
+      queue.sync {
+        let res = performSaveSystemCopySnapshot(snapshot)
+        return (res.entryID, makeState(removedBlobs: res.removedBlobs))
+      }
+    }
+
+    func saveVoiceEntrySync(
+      text: String, modeRaw: String, modeTitle: String,
+      targetAppName: String, recognitionID: Int64?
+    ) -> (entryID: Int64?, state: SnapshotState) {
+      queue.sync {
+        let res = performSaveVoiceEntry(
+          text: text, modeRaw: modeRaw, modeTitle: modeTitle,
+          targetAppName: targetAppName, recognitionID: recognitionID)
+        return (res.entryID, makeState(removedBlobs: res.removedBlobs))
+      }
+    }
+
+    func updateVoiceEntrySync(recognitionID: Int64, correctedText: String) -> SnapshotState {
+      queue.sync {
+        let removed = performUpdateVoiceEntry(
+          recognitionID: recognitionID, correctedText: correctedText)
+        return makeState(removedBlobs: removed)
+      }
+    }
+
+    func touchSync(_ id: Int64) -> SnapshotState {
+      queue.sync {
+        do {
+          try execute(
+            "UPDATE clipboard_entries SET updated_at = ? WHERE id = ?",
+            [.double(Date().timeIntervalSince1970), .int64(id)])
+        } catch {
+          lastError = error.localizedDescription
+        }
+        return makeState()
+      }
+    }
+
+    func togglePinSync(_ id: Int64) -> SnapshotState {
+      queue.sync {
+        do {
+          try execute(
+            "UPDATE clipboard_entries SET pinned = CASE WHEN pinned = 0 THEN 1 ELSE 0 END WHERE id = ?",
+            [.int64(id)])
+        } catch {
+          lastError = error.localizedDescription
+        }
+        return makeState()
+      }
+    }
+
+    func deleteSync(_ id: Int64) -> SnapshotState {
+      queue.sync {
+        var removed: [String] = []
+        do {
+          try execute("DELETE FROM clipboard_entries WHERE id = ?", [.int64(id)])
+          removed = garbageCollectBlobs()
+        } catch {
+          lastError = error.localizedDescription
+        }
+        return makeState(removedBlobs: removed)
+      }
+    }
+
+    func clearAllSync() -> SnapshotState {
+      lock.lock()
+      generation &+= 1
+      pendingOps.removeAll()
+      lock.unlock()
+      return queue.sync {
+        var removed: [String] = []
+        do {
+          try execute("DELETE FROM clipboard_entries")
+          try? execute("PRAGMA wal_checkpoint(TRUNCATE)")
+          removed = garbageCollectBlobs()
+        } catch {
+          lastError = error.localizedDescription
+        }
+        return makeState(removedBlobs: removed)
+      }
+    }
+
+    func setHistoryLimitSync(_ limit: Int) throws -> SnapshotState {
+      try queue.sync {
+        let current = currentMaxEntries
+        guard ClipboardStore.historyLimitOptions.contains(limit), limit != current else {
+          return makeState()
+        }
+        var removed: [String] = []
+        if limit < current {
+          removed = try pruneIfNeeded(collectBlobs: true, limit: limit)
+        }
+        lock.lock()
+        maxEntries = limit
+        lock.unlock()
+        return makeState(removedBlobs: removed)
+      }
+    }
+
+    func garbageCollectBlobsSync() -> SnapshotState {
+      queue.sync {
+        let removed = garbageCollectBlobs()
+        return makeState(removedBlobs: removed)
+      }
+    }
+
+    func reloadSync() -> SnapshotState {
+      queue.sync { makeState() }
+    }
+
+    // MARK: - StorageEngine Internal DB Logic
+
+    private func createSchema() throws {
+      try execute(
+        """
+        CREATE TABLE IF NOT EXISTS clipboard_entries (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          created_at REAL NOT NULL,
+          updated_at REAL NOT NULL,
+          pinned INTEGER NOT NULL DEFAULT 0,
+          origin_kind TEXT NOT NULL,
+          voice_mode TEXT,
+          voice_skill TEXT,
+          recognition_id INTEGER,
+          source_bundle_id TEXT NOT NULL DEFAULT '',
+          source_app_name TEXT NOT NULL DEFAULT '',
+          platform_id TEXT NOT NULL DEFAULT '',
+          platform_name TEXT NOT NULL DEFAULT '',
+          source_url TEXT,
+          window_title TEXT,
+          target_app_name TEXT,
+          content_kind TEXT NOT NULL,
+          format_label TEXT NOT NULL DEFAULT '',
+          format_tags TEXT NOT NULL DEFAULT '[]',
+          plain_text TEXT NOT NULL DEFAULT '',
+          preview_title TEXT NOT NULL DEFAULT '',
+          item_count INTEGER NOT NULL DEFAULT 1,
+          representation_count INTEGER NOT NULL DEFAULT 1,
+          total_bytes INTEGER NOT NULL DEFAULT 0,
+          content_hash TEXT NOT NULL,
+          thumbnail_blob TEXT
+        )
+        """)
+      try execute(
+        """
+        CREATE TABLE IF NOT EXISTS clipboard_representations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          entry_id INTEGER NOT NULL REFERENCES clipboard_entries(id) ON DELETE CASCADE,
+          item_index INTEGER NOT NULL,
+          type_order INTEGER NOT NULL,
+          uti TEXT NOT NULL,
+          byte_size INTEGER NOT NULL,
+          inline_data BLOB,
+          blob_key TEXT
+        )
+        """)
+      try execute(
+        "CREATE INDEX IF NOT EXISTS idx_clipboard_order ON clipboard_entries(pinned DESC, updated_at DESC, id DESC)"
+      )
+      try execute(
+        "CREATE INDEX IF NOT EXISTS idx_clipboard_hash ON clipboard_entries(content_hash)"
+      )
+      try execute(
+        "CREATE INDEX IF NOT EXISTS idx_clipboard_origin ON clipboard_entries(origin_kind)"
+      )
+      try execute(
+        "CREATE INDEX IF NOT EXISTS idx_clipboard_platform ON clipboard_entries(platform_id)"
+      )
+      try execute(
+        "CREATE INDEX IF NOT EXISTS idx_clipboard_recognition ON clipboard_entries(recognition_id)"
+      )
+      try execute(
+        "CREATE INDEX IF NOT EXISTS idx_clipboard_reps_entry ON clipboard_representations(entry_id, item_index, type_order)"
+      )
+    }
+
+    private func performSaveSystemCopySnapshot(
+      _ snapshot: ClipboardCaptureSnapshot
+    ) -> (entryID: Int64?, removedBlobs: [String]) {
+      let flat = snapshot.items.flatMap { $0 }
+      guard !flat.isEmpty else { return (nil, []) }
+
+      let hash = ClipboardStore.computeContentHash(originKind: .system, items: snapshot.items)
+      let nowTs = Date().timeIntervalSince1970
+
+      do {
+        if let existing = try findExistingSystemEntry(hash: hash) {
+          let needsAnalysis =
+            existing.platformID.isEmpty || existing.platformID == "unknown"
+            || existing.platformName.isEmpty || existing.platformName == "未知应用"
+            || existing.sourceBundleID.isEmpty || existing.sourceAppName.isEmpty
+            || existing.sourceURL == nil
+          let needsThumb = existing.thumbnailBlob == nil
+
+          if !needsAnalysis && !needsThumb {
+            try execute(
+              "UPDATE clipboard_entries SET updated_at = ? WHERE id = ?",
+              [.double(nowTs), .int64(existing.id)])
+            return (existing.id, [])
+          }
+
+          let analysis = needsAnalysis
+            ? ClipboardPlatformDetector.analyze(
+                items: snapshot.items,
+                frontmostBundleID: snapshot.frontmostBundleID,
+                frontmostAppName: snapshot.frontmostAppName)
+            : nil
+          let thumbData = needsThumb ? ClipboardPlatformDetector.makeThumbnailPNG(from: flat) : nil
+          let nextThumb = try thumbData.map { try writeBlob($0, prefix: "thumb_") } ?? existing.thumbnailBlob
+
+          let nextPlatformID =
+            (existing.platformID.isEmpty || existing.platformID == "unknown")
+            ? (analysis?.platformID ?? existing.platformID) : existing.platformID
+          let nextPlatformName =
+            (existing.platformName.isEmpty || existing.platformName == "未知应用")
+            ? (analysis?.platformName ?? existing.platformName) : existing.platformName
+          let nextBundleID =
+            existing.sourceBundleID.isEmpty ? (analysis?.sourceBundleID ?? "") : existing.sourceBundleID
+          let nextAppName =
+            existing.sourceAppName.isEmpty ? (analysis?.sourceAppName ?? "") : existing.sourceAppName
+          let nextSourceURL = existing.sourceURL ?? analysis?.sourceURL
+          let nextWindowTitle = existing.windowTitle ?? snapshot.windowTitle
+
+          try execute(
+            """
+            UPDATE clipboard_entries
+            SET updated_at = ?, source_bundle_id = ?, source_app_name = ?,
+                platform_id = ?, platform_name = ?, source_url = ?, window_title = ?,
+                thumbnail_blob = ?
+            WHERE id = ?
+            """,
+            [
+              .double(nowTs), .text(nextBundleID), .text(nextAppName),
+              .text(nextPlatformID), .text(nextPlatformName),
+              .optionalText(nextSourceURL), .optionalText(nextWindowTitle),
+              .optionalText(nextThumb), .int64(existing.id),
+            ])
+          return (existing.id, [])
+        }
+
+        let analysis = ClipboardPlatformDetector.analyze(
+          items: snapshot.items,
+          frontmostBundleID: snapshot.frontmostBundleID,
+          frontmostAppName: snapshot.frontmostAppName)
+        let thumbnailData = ClipboardPlatformDetector.makeThumbnailPNG(from: flat)
+        return try insertNewSystemEntry(
+          items: snapshot.items, flat: flat, analysis: analysis,
+          windowTitle: snapshot.windowTitle, thumbnailData: thumbnailData,
+          hash: hash, nowTs: nowTs)
+      } catch {
+        lastError = error.localizedDescription
+        return (nil, [])
+      }
+    }
+
+    private func performSaveSystemCopy(
+      items: [[CapturedRepresentation]],
+      analysis: PlatformAnalysis,
+      windowTitle: String?,
+      thumbnailData: Data?
+    ) -> (entryID: Int64?, removedBlobs: [String]) {
+      let flat = items.flatMap { $0 }
+      guard !flat.isEmpty else { return (nil, []) }
+
+      let hash = ClipboardStore.computeContentHash(originKind: .system, items: items)
+      let nowTs = Date().timeIntervalSince1970
+
+      do {
+        if let existing = try findExistingSystemEntry(hash: hash) {
+          let nextPlatformID =
+            (existing.platformID.isEmpty || existing.platformID == "unknown")
+            ? analysis.platformID : existing.platformID
+          let nextPlatformName =
+            (existing.platformName.isEmpty || existing.platformName == "未知应用")
+            ? analysis.platformName : existing.platformName
+          let nextBundleID =
+            existing.sourceBundleID.isEmpty ? analysis.sourceBundleID : existing.sourceBundleID
+          let nextAppName =
+            existing.sourceAppName.isEmpty ? analysis.sourceAppName : existing.sourceAppName
+          let nextSourceURL = existing.sourceURL ?? analysis.sourceURL
+          let nextWindowTitle = existing.windowTitle ?? windowTitle
+          var nextThumb = existing.thumbnailBlob
+          if nextThumb == nil, let thumbnailData {
+            nextThumb = try writeBlob(thumbnailData, prefix: "thumb_")
+          }
+
+          try execute(
+            """
+            UPDATE clipboard_entries
+            SET updated_at = ?, source_bundle_id = ?, source_app_name = ?,
+                platform_id = ?, platform_name = ?, source_url = ?, window_title = ?,
+                thumbnail_blob = ?
+            WHERE id = ?
+            """,
+            [
+              .double(nowTs), .text(nextBundleID), .text(nextAppName),
+              .text(nextPlatformID), .text(nextPlatformName),
+              .optionalText(nextSourceURL), .optionalText(nextWindowTitle),
+              .optionalText(nextThumb), .int64(existing.id),
+            ])
+          return (existing.id, [])
+        }
+
+        return try insertNewSystemEntry(
+          items: items, flat: flat, analysis: analysis,
+          windowTitle: windowTitle, thumbnailData: thumbnailData,
+          hash: hash, nowTs: nowTs)
+      } catch {
+        lastError = error.localizedDescription
+        return (nil, [])
+      }
+    }
+
+    private func insertNewSystemEntry(
+      items: [[CapturedRepresentation]],
+      flat: [CapturedRepresentation],
+      analysis: PlatformAnalysis,
+      windowTitle: String?,
+      thumbnailData: Data?,
+      hash: String,
+      nowTs: Double
+    ) throws -> (entryID: Int64?, removedBlobs: [String]) {
+      let totalBytes = flat.reduce(0) { $0 + $1.data.count }
+      let tagsJSON = ClipboardStore.encodeTags(analysis.formatTags)
+      let thumbKey = try thumbnailData.map { try writeBlob($0, prefix: "thumb_") }
+
+      try execute("BEGIN IMMEDIATE")
+      do {
+        try execute(
+          """
+          INSERT INTO clipboard_entries(
+            created_at, updated_at, pinned, origin_kind, voice_mode, voice_skill, recognition_id,
+            source_bundle_id, source_app_name, platform_id, platform_name, source_url, window_title,
+            target_app_name, content_kind, format_label, format_tags, plain_text, preview_title,
+            item_count, representation_count, total_bytes, content_hash, thumbnail_blob
+          ) VALUES(?,?,0,'system',NULL,NULL,NULL,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?)
+          """,
+          [
+            .double(nowTs), .double(nowTs),
+            .text(analysis.sourceBundleID), .text(analysis.sourceAppName),
+            .text(analysis.platformID), .text(analysis.platformName),
+            .optionalText(analysis.sourceURL), .optionalText(windowTitle),
+            .text(analysis.contentKind.rawValue), .text(analysis.formatLabel), .text(tagsJSON),
+            .text(analysis.plainText), .text(analysis.previewTitle),
+            .int64(Int64(items.count)), .int64(Int64(flat.count)),
+            .int64(Int64(totalBytes)), .text(hash), .optionalText(thumbKey),
+          ])
+        let entryID = sqlite3_last_insert_rowid(db)
+        try insertRepresentations(entryID: entryID, items: items)
+        try execute("COMMIT")
+        let removed = try pruneIfNeeded(collectBlobs: true)
+        return (entryID, removed)
+      } catch {
+        try? execute("ROLLBACK")
+        throw error
+      }
+    }
+
+    private func performSaveVoiceEntry(
+      text: String, modeRaw: String, modeTitle: String,
+      targetAppName: String, recognitionID: Int64?
+    ) -> (entryID: Int64?, removedBlobs: [String]) {
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return (nil, []) }
+
+      let data = Data(text.utf8)
+      let rep = CapturedRepresentation(
+        itemIndex: 0, typeOrder: 0, uti: "public.utf8-plain-text", data: data)
+      let items = [[rep]]
+      let hash = ClipboardStore.computeContentHash(originKind: .voice, items: items)
+      let nowTs = Date().timeIntervalSince1970
+      let formatLabel = modeRaw == "rewrite" ? modeTitle : "语音\(modeTitle)"
+      let formatTags = [formatLabel, "纯文本"]
+      let previewTitle = ClipboardPlatformDetector.makePreviewTitle(from: text, fallback: formatLabel)
+
+      do {
+        if let existing = try findExistingVoiceEntry(hash: hash, mode: modeRaw) {
+          try execute(
+            """
+            UPDATE clipboard_entries
+            SET updated_at = ?, recognition_id = COALESCE(?, recognition_id),
+                target_app_name = CASE WHEN ? != '' THEN ? ELSE target_app_name END
+            WHERE id = ?
+            """,
+            [
+              .double(nowTs), .optionalInt64(recognitionID),
+              .text(targetAppName), .text(targetAppName), .int64(existing.id),
+            ])
+          return (existing.id, [])
+        }
+
+        try execute("BEGIN IMMEDIATE")
+        do {
+          try execute(
+            """
+            INSERT INTO clipboard_entries(
+              created_at, updated_at, pinned, origin_kind, voice_mode, voice_skill, recognition_id,
+              source_bundle_id, source_app_name, platform_id, platform_name, source_url, window_title,
+              target_app_name, content_kind, format_label, format_tags, plain_text, preview_title,
+              item_count, representation_count, total_bytes, content_hash, thumbnail_blob
+            ) VALUES(?,?,0,'voice',?,NULL,?,'local.yuji.voice','语记','yuji','语记',NULL,NULL,?, 'text', ?,?,?,?, 1, 1, ?, ?, NULL)
+            """,
+            [
+              .double(nowTs), .double(nowTs),
+              .text(modeRaw), .optionalInt64(recognitionID),
+              .optionalText(targetAppName.isEmpty ? nil : targetAppName),
+              .text(formatLabel), .text(ClipboardStore.encodeTags(formatTags)),
+              .text(text), .text(previewTitle),
+              .int64(Int64(data.count)), .text(hash),
+            ])
+          let entryID = sqlite3_last_insert_rowid(db)
+          try insertRepresentations(entryID: entryID, items: items)
+          try execute("COMMIT")
+          let removed = try pruneIfNeeded(collectBlobs: true)
+          return (entryID, removed)
+        } catch {
+          try? execute("ROLLBACK")
+          throw error
+        }
+      } catch {
+        lastError = error.localizedDescription
+        return (nil, [])
+      }
+    }
+
+    private func performUpdateVoiceEntry(recognitionID: Int64, correctedText: String) -> [String] {
+      let trimmed = correctedText.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return [] }
+
+      do {
+        var entryID: Int64?
+        var formatLabel = "语音听写"
+        try query(
+          "SELECT id, format_label FROM clipboard_entries WHERE recognition_id = ? LIMIT 1",
+          [.int64(recognitionID)]
+        ) { stmt in
+          entryID = sqlite3_column_int64(stmt, 0)
+          if let cStr = sqlite3_column_text(stmt, 1) { formatLabel = String(cString: cStr) }
+        }
+        guard let entryID else { return [] }
+
+        let data = Data(correctedText.utf8)
+        let rep = CapturedRepresentation(
+          itemIndex: 0, typeOrder: 0, uti: "public.utf8-plain-text", data: data)
+        let newHash = ClipboardStore.computeContentHash(originKind: .voice, items: [[rep]])
+        let previewTitle = ClipboardPlatformDetector.makePreviewTitle(
+          from: correctedText, fallback: formatLabel)
+        let nowTs = Date().timeIntervalSince1970
+
+        try execute("BEGIN IMMEDIATE")
+        do {
+          try execute(
+            """
+            UPDATE clipboard_entries
+            SET updated_at = ?, plain_text = ?, preview_title = ?, total_bytes = ?, content_hash = ?
+            WHERE id = ?
+            """,
+            [
+              .double(nowTs), .text(correctedText), .text(previewTitle),
+              .int64(Int64(data.count)), .text(newHash), .int64(entryID),
+            ])
+          try execute("DELETE FROM clipboard_representations WHERE entry_id = ?", [.int64(entryID)])
+          try insertRepresentations(entryID: entryID, items: [[rep]])
+          try execute("COMMIT")
+          return garbageCollectBlobs()
+        } catch {
+          try? execute("ROLLBACK")
+          throw error
+        }
+      } catch {
+        lastError = error.localizedDescription
+        return []
+      }
+    }
+
+    private func fetchAllEntries() throws -> [ClipboardEntry] {
+      var list: [ClipboardEntry] = []
+      try query(
+        """
+        SELECT id, created_at, updated_at, pinned, origin_kind, voice_mode, voice_skill, recognition_id,
+               source_bundle_id, source_app_name, platform_id, platform_name, source_url, window_title,
+               target_app_name, content_kind, format_label, format_tags, plain_text, preview_title,
+               item_count, representation_count, total_bytes, content_hash, thumbnail_blob
+        FROM clipboard_entries
+        ORDER BY pinned DESC, updated_at DESC, id DESC
+        """
+      ) { stmt in
+        list.append(ClipboardStore.decodeEntry(stmt))
+      }
+      return list
+    }
+
+    @discardableResult
+    private func pruneIfNeeded(collectBlobs: Bool = true, limit: Int? = nil) throws -> [String] {
+      let effectiveLimit = limit ?? currentMaxEntries
+      try execute(
+        """
+        DELETE FROM clipboard_entries
+        WHERE id NOT IN (
+          SELECT id FROM clipboard_entries
+          ORDER BY updated_at DESC, id DESC
+          LIMIT ?
+        )
+        """,
+        [.int64(Int64(effectiveLimit))])
+      return collectBlobs ? garbageCollectBlobs() : []
+    }
+
+    @discardableResult
+    private func garbageCollectBlobs() -> [String] {
+      var referenced = Set<String>()
+      do {
+        try query(
+          "SELECT DISTINCT blob_key FROM clipboard_representations WHERE blob_key IS NOT NULL"
+        ) { stmt in
+          if let s = sqlite3_column_text(stmt, 0) { referenced.insert(String(cString: s)) }
+        }
+        try query(
+          "SELECT DISTINCT thumbnail_blob FROM clipboard_entries WHERE thumbnail_blob IS NOT NULL"
+        ) { stmt in
+          if let s = sqlite3_column_text(stmt, 0) { referenced.insert(String(cString: s)) }
+        }
+      } catch {
+        lastError = error.localizedDescription
+        return []
+      }
+      guard let files = try? FileManager.default.contentsOfDirectory(
+        at: blobsDirectory, includingPropertiesForKeys: nil)
+      else { return [] }
+      var removed: [String] = []
+      for file in files {
+        let name = file.lastPathComponent
+        if !referenced.contains(name) {
+          try? FileManager.default.removeItem(at: file)
+          removed.append(name)
+        }
+      }
+      return removed
+    }
+
+    private func findExistingSystemEntry(hash: String) throws -> ClipboardEntry? {
+      var found: ClipboardEntry?
+      try query(
+        """
+        SELECT id, created_at, updated_at, pinned, origin_kind, voice_mode, voice_skill, recognition_id,
+               source_bundle_id, source_app_name, platform_id, platform_name, source_url, window_title,
+               target_app_name, content_kind, format_label, format_tags, plain_text, preview_title,
+               item_count, representation_count, total_bytes, content_hash, thumbnail_blob
+        FROM clipboard_entries
+        WHERE content_hash = ? AND origin_kind = 'system'
+        ORDER BY id DESC LIMIT 1
+        """,
+        [.text(hash)]
+      ) { stmt in
+        found = ClipboardStore.decodeEntry(stmt)
+      }
+      return found
+    }
+
+    private func findExistingVoiceEntry(hash: String, mode: String) throws -> ClipboardEntry? {
+      var found: ClipboardEntry?
+      try query(
+        """
+        SELECT id, created_at, updated_at, pinned, origin_kind, voice_mode, voice_skill, recognition_id,
+               source_bundle_id, source_app_name, platform_id, platform_name, source_url, window_title,
+               target_app_name, content_kind, format_label, format_tags, plain_text, preview_title,
+               item_count, representation_count, total_bytes, content_hash, thumbnail_blob
+        FROM clipboard_entries
+        WHERE content_hash = ? AND origin_kind = 'voice'
+          AND COALESCE(voice_mode, '') = ? AND COALESCE(voice_skill, '') = ''
+        ORDER BY id DESC LIMIT 1
+        """,
+        [.text(hash), .text(mode)]
+      ) { stmt in
+        found = ClipboardStore.decodeEntry(stmt)
+      }
+      return found
+    }
+
+    private func insertRepresentations(entryID: Int64, items: [[CapturedRepresentation]]) throws {
+      for group in items {
+        for rep in group {
+          if rep.data.count <= ClipboardStore.inlineThresholdBytes {
+            try execute(
+              """
+              INSERT INTO clipboard_representations(
+                entry_id, item_index, type_order, uti, byte_size, inline_data, blob_key
+              ) VALUES(?,?,?,?,?,?,NULL)
+              """,
+              [
+                .int64(entryID), .int64(Int64(rep.itemIndex)), .int64(Int64(rep.typeOrder)),
+                .text(rep.uti), .int64(Int64(rep.data.count)), .blob(rep.data),
+              ])
+          } else {
+            let key = try writeBlob(rep.data)
+            try execute(
+              """
+              INSERT INTO clipboard_representations(
+                entry_id, item_index, type_order, uti, byte_size, inline_data, blob_key
+              ) VALUES(?,?,?,?,?,NULL,?)
+              """,
+              [
+                .int64(entryID), .int64(Int64(rep.itemIndex)), .int64(Int64(rep.typeOrder)),
+                .text(rep.uti), .int64(Int64(rep.data.count)), .text(key),
+              ])
+          }
+        }
+      }
+    }
+
+    private func writeBlob(_ data: Data, prefix: String = "") throws -> String {
+      let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+      let ext = prefix.isEmpty ? "blob" : "png"
+      let filename = "\(prefix)\(digest).\(ext)"
+      let url = blobsDirectory.appendingPathComponent(filename)
+      if !FileManager.default.fileExists(atPath: url.path) {
+        try data.write(to: url, options: .atomic)
+      }
+      return filename
+    }
+
+    private func query(
+      _ sql: String, _ params: [SQLParam] = [], _ onRow: ((OpaquePointer) -> Void)? = nil
+    ) throws {
+      try ClipboardStore.query(db, sql, params, onRow)
+    }
+
+    private func execute(_ sql: String, _ params: [SQLParam] = []) throws {
+      try query(sql, params)
+    }
   }
 }
 

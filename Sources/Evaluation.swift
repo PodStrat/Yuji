@@ -97,6 +97,214 @@ struct Evaluation {
     await asr.releaseModels()
     await writer.releaseModels()
   }
+
+  private static func percentiles(_ values: [Double]) -> [String: Any] {
+    let sorted = values.sorted()
+    guard !sorted.isEmpty else {
+      return ["n": 0, "min": 0.0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0]
+    }
+    func at(_ p: Double) -> Double {
+      let idx = min(sorted.count - 1, max(0, Int(ceil(p * Double(sorted.count))) - 1))
+      return (sorted[idx] * 1000).rounded() / 1000
+    }
+    return [
+      "n": sorted.count,
+      "min": (sorted.first! * 1000).rounded() / 1000,
+      "p50": at(0.50),
+      "p95": at(0.95),
+      "p99": at(0.99),
+      "max": (sorted.last! * 1000).rounded() / 1000,
+    ]
+  }
+
+  static func benchStopToDraft(_ manifestPath: String, _ outputPath: String) async throws {
+    let asr = SpeechEngine()
+    let writer = Writer()
+    let list =
+      try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: manifestPath)))
+      as! [[String: Any]]
+    guard let first = list.first else { throw VoiceError("Stop-to-draft manifest is empty.") }
+
+    func runItem(_ entry: [String: Any]) async throws -> (row: [String: Any], totalMs: Double, mode: String) {
+      let file = entry["file"] as! String
+      let terms = entry["terms"] as? [String] ?? []
+      let samples = try Microphone.file(URL(fileURLWithPath: file))
+      let mode = VoiceMode(rawValue: entry["mode"] as? String ?? "dictate") ?? .dictate
+      let hints = terms.isEmpty ? "" : "Preferred spellings: " + terms.joined(separator: ", ")
+
+      let tStart = now()
+      let recorded = try await readRecording(samples, using: asr, terms: terms)
+      let tAfterASR = now()
+
+      let classifierMs = recorded.segments.reduce(0.0) { $0 + $1.classifierSeconds * 1000.0 }
+      let asrQueueMs = recorded.segments.reduce(0.0) { $0 + $1.queueSeconds * 1000.0 }
+      let asrDecoderMs = recorded.segments.reduce(0.0) { $0 + $1.decoderSeconds * 1000.0 }
+      let asrTotalMs = (tAfterASR - tStart) * 1000.0
+
+      let result: String
+      let writerStart = now()
+      if recorded.transcript.text.isEmpty {
+        result = ""
+      } else if mode == .rewrite {
+        guard let source = entry["source"] as? String, !source.isEmpty else {
+          throw VoiceError("改写需要清单中的 source 原文。")
+        }
+        result = try await writer.rewrite(source, instruction: recorded.transcript.text)
+      } else {
+        result = try await writer.draft(recorded.transcript, mode: mode, hints: hints)
+      }
+      let writerMs = (now() - writerStart) * 1000.0
+      let totalMs = (now() - tStart) * 1000.0
+
+      let row: [String: Any] = [
+        "tag": entry["tag"] ?? "",
+        "mode": mode.rawValue,
+        "audio_s": Double(samples.count) / Double(AudioStream.sampleRate),
+        "raw": recorded.transcript.text,
+        "text": result,
+        "classifier_ms": (classifierMs * 1000).rounded() / 1000,
+        "asr_queue_ms": (asrQueueMs * 1000).rounded() / 1000,
+        "asr_decoder_ms": (asrDecoderMs * 1000).rounded() / 1000,
+        "asr_ms": (asrTotalMs * 1000).rounded() / 1000,
+        "writer_ms": (writerMs * 1000).rounded() / 1000,
+        "total_ms": (totalMs * 1000).rounded() / 1000,
+      ]
+      return (row, totalMs, mode.rawValue)
+    }
+
+    // Separate cold first-run (loading + first metal shader compile) from warm distribution.
+    let cold = try await runItem(first)
+
+    var rows: [[String: Any]] = []
+    var allTotalMs: [Double] = []
+    var dictateTotalMs: [Double] = []
+    var translateTotalMs: [Double] = []
+    var rewriteTotalMs: [Double] = []
+
+    for entry in list {
+      let item = try await runItem(entry)
+      rows.append(item.row)
+      allTotalMs.append(item.totalMs)
+      switch item.mode {
+      case "dictate": dictateTotalMs.append(item.totalMs)
+      case "translate": translateTotalMs.append(item.totalMs)
+      case "rewrite": rewriteTotalMs.append(item.totalMs)
+      default: break
+      }
+    }
+
+    let report: [String: Any] = [
+      "cold_first_ms": cold.row,
+      "warm_summary": [
+        "all_total_ms": percentiles(allTotalMs),
+        "dictate_total_ms": percentiles(dictateTotalMs),
+        "translate_total_ms": percentiles(translateTotalMs),
+        "rewrite_total_ms": percentiles(rewriteTotalMs),
+        "asr_ms": percentiles(rows.compactMap { $0["asr_ms"] as? Double }),
+        "writer_ms": percentiles(rows.compactMap { $0["writer_ms"] as? Double }),
+        "classifier_ms": percentiles(rows.compactMap { $0["classifier_ms"] as? Double }),
+      ],
+      "items": rows,
+    ]
+    let json = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+    try json.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+    await asr.releaseModels()
+    await writer.releaseModels()
+  }
+
+  static func benchLongCapacity(_ outputPath: String) async throws {
+    let asr = SpeechEngine()
+    let writer = Writer()
+    try await asr.warm()
+    try await writer.warm()
+
+    // 1. 32s continuous audio capacity check using real ASR100 long speech if available, else synthetic
+    let casesPath = "benchmark/ASR100/audio.zip"
+    var audioSamples: [Float]
+    if FileManager.default.fileExists(atPath: casesPath) {
+      let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("yuji-cap-\(UUID().uuidString).wav")
+      defer { try? FileManager.default.removeItem(at: tmp) }
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+      proc.arguments = ["-p", casesPath, "B080.wav"]
+      let pipe = Pipe()
+      proc.standardOutput = pipe
+      try proc.run()
+      let wavData = pipe.fileHandleForReading.readDataToEndOfFile()
+      proc.waitUntilExit()
+      if proc.terminationStatus == 0 && !wavData.isEmpty {
+        try wavData.write(to: tmp)
+        audioSamples = try Microphone.file(tmp)
+      } else {
+        audioSamples = []
+      }
+    } else {
+      audioSamples = []
+    }
+    if audioSamples.isEmpty {
+      let n = AudioStream.sampleRate * 32
+      audioSamples = (0..<n).map { i in
+        let t = Float(i) / Float(AudioStream.sampleRate)
+        return 0.25 * sin(2 * Float.pi * 220 * t) + 0.15 * sin(2 * Float.pi * 440 * t)
+      }
+    } else {
+      let targetCount = AudioStream.sampleRate * 32
+      while audioSamples.count < targetCount {
+        audioSamples.append(contentsOf: audioSamples)
+      }
+      if audioSamples.count > targetCount {
+        audioSamples = Array(audioSamples.prefix(targetCount))
+      }
+    }
+
+    let tAsrStart = now()
+    let recorded = try await readRecording(audioSamples, using: asr, terms: [])
+    let asrMs = (now() - tAsrStart) * 1000.0
+    if recorded.transcript.text.isEmpty {
+      throw VoiceError("32s long audio capacity check returned empty transcript.")
+    }
+
+    // 2. ~8,000-character document rewrite check (verify zero truncation)
+    let paragraph = "第%02d段：本周我们完成了本地推理与剪贴板性能核查，验证了 macOS 端侧大模型在长文处理、中英混说术语（如 API、SQLite、Metal 4）及数字时间格式上的稳定性，确保所有段落和关键数值都能完整保留。\n"
+    var longText = ""
+    var idx = 1
+    while longText.count < 8000 {
+      longText += String(format: paragraph, idx)
+      idx += 1
+    }
+    let tWriterStart = now()
+    let rewritten = try await writer.rewrite(
+      longText,
+      instruction: "把文中的“核查”全部替换成“检查”，其余所有段落、数字和英文原文完整保留，不要删减。")
+    let writerMs = (now() - tWriterStart) * 1000.0
+
+    let preservedLength = rewritten.count >= Int(Double(longText.count) * 0.85)
+    let replacedCorrectly = rewritten.contains("检查") && !rewritten.contains("核查")
+    if !preservedLength {
+      throw VoiceError("Long-text capacity check truncated output: input=\(longText.count) output=\(rewritten.count)")
+    }
+
+    let report: [String: Any] = [
+      "audio_32s": [
+        "samples": audioSamples.count,
+        "duration_s": Double(audioSamples.count) / Double(AudioStream.sampleRate),
+        "segments": recorded.segments.count,
+        "transcript_chars": recorded.transcript.text.count,
+        "elapsed_ms": (asrMs * 1000).rounded() / 1000,
+      ],
+      "text_8000_chars": [
+        "input_chars": longText.count,
+        "output_chars": rewritten.count,
+        "preserved_length": preservedLength,
+        "replaced_correctly": replacedCorrectly,
+        "elapsed_ms": (writerMs * 1000).rounded() / 1000,
+      ],
+    ]
+    let json = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+    try json.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+    await asr.releaseModels()
+    await writer.releaseModels()
+  }
 }
 
 // Replay the same chunking used by the recording timer, without waiting for the microphone.
@@ -1085,5 +1293,107 @@ enum PersonalizationCheck {
       to: URL(fileURLWithPath: path))
     await speech.releaseModels()
     await writer.releaseModels()
+  }
+
+  private static func percentiles(_ values: [Double]) -> [String: Any] {
+    let sorted = values.sorted()
+    guard !sorted.isEmpty else {
+      return ["n": 0, "min": 0.0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0]
+    }
+    func at(_ p: Double) -> Double {
+      let idx = min(sorted.count - 1, max(0, Int(ceil(p * Double(sorted.count))) - 1))
+      return (sorted[idx] * 1000).rounded() / 1000
+    }
+    return [
+      "n": sorted.count,
+      "min": (sorted.first! * 1000).rounded() / 1000,
+      "p50": at(0.50),
+      "p95": at(0.95),
+      "p99": at(0.99),
+      "max": (sorted.last! * 1000).rounded() / 1000,
+    ]
+  }
+
+  @MainActor static func benchModelsUI(outputPath: String, rounds: Int) async {
+    let delegate = VoiceApp()
+    let window = delegate.ui.ensureSettingsWindowForBenchmark()
+    window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+    window.orderBack(nil)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+    func flushFrame() {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.002))
+      window.contentView?.layoutSubtreeIfNeeded()
+      CATransaction.flush()
+    }
+
+    // 1. First open of Models pane
+    ModelLibrary.resetDebugFileStatFolderScans()
+    let tFirst0 = now()
+    delegate.ui.setSettingsPaneForBenchmark(.models)
+    flushFrame()
+    let firstOpenMs = (now() - tFirst0) * 1000.0
+    await ModelStorageCache.shared.waitForIdle()
+    flushFrame()
+    let firstOpenPopulatedMs = (now() - tFirst0) * 1000.0
+    let firstScans = ModelLibrary.debugFileStatFolderScans
+    let localCount = delegate.modelSettings.localModels.count
+
+    // 2. Repeated reopen rounds (.permissions -> .models)
+    var reopenMs: [Double] = []
+    ModelLibrary.resetDebugFileStatFolderScans()
+    for _ in 0..<rounds {
+      delegate.ui.setSettingsPaneForBenchmark(.permissions)
+      flushFrame()
+      let t0 = now()
+      delegate.ui.setSettingsPaneForBenchmark(.models)
+      flushFrame()
+      reopenMs.append((now() - t0) * 1000.0)
+    }
+    let reopenScans = ModelLibrary.debugFileStatFolderScans
+    window.close()
+
+    let report: [String: Any] = [
+      "rounds": rounds,
+      "local_models_count": localCount,
+      "first_open_ms": (firstOpenMs * 1000).rounded() / 1000,
+      "first_open_populated_ms": (firstOpenPopulatedMs * 1000).rounded() / 1000,
+      "first_open_folder_scans": firstScans,
+      "reopen_ms": percentiles(reopenMs),
+      "reopen_folder_scans_total": reopenScans,
+      "reopen_folder_scans_per_open": rounds > 0 ? Double(reopenScans) / Double(rounds) : 0.0,
+    ]
+    let json = try! JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+    try! json.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+  }
+
+  @MainActor static func benchHotkeyUI(outputPath: String, rounds: Int) async {
+    let delegate = VoiceApp()
+    _ = await ModelStorageCache.shared.refreshNow(force: true)
+    let origin = NSWorkspace.shared.frontmostApplication
+    // 1 warmup trigger so NSPanel backing window is initialized once before timing
+    _ = delegate.benchmarkHotkeyTurn(origin: origin)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+
+    ModelLibrary.resetDebugFileStatFolderScans()
+    var keyToFlushMs: [Double] = []
+    var keyTurnTotalMs: [Double] = []
+    for _ in 0..<rounds {
+      let timing = delegate.benchmarkHotkeyTurn(origin: origin)
+      keyToFlushMs.append(timing.keyToFlushMs)
+      keyTurnTotalMs.append(timing.turnTotalMs)
+      RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+    }
+    let scans = ModelLibrary.debugFileStatFolderScans
+
+    let report: [String: Any] = [
+      "rounds": rounds,
+      "key_to_flush_ms": percentiles(keyToFlushMs),
+      "key_turn_total_ms": percentiles(keyTurnTotalMs),
+      "folder_scans_total": scans,
+      "folder_scans_per_press": rounds > 0 ? Double(scans) / Double(rounds) : 0.0,
+    ]
+    let json = try! JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+    try! json.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
   }
 }

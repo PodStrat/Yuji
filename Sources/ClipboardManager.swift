@@ -18,6 +18,10 @@ import ImageIO
   private static let maxEntryBytes = 40 * 1024 * 1024
   private static let redundantTiffThreshold = 4 * 1024 * 1024
   private static let sourceType = NSPasteboard.PasteboardType("org.nspasteboard.source")
+  nonisolated(unsafe) static var debugThumbnailBuildCount: Int {
+    get { ClipboardPlatformDetector.debugThumbnailBuildCount }
+    set { ClipboardPlatformDetector.debugThumbnailBuildCount = newValue }
+  }
 
   let store: ClipboardStore
   private let board: NSPasteboard
@@ -101,8 +105,9 @@ import ImageIO
   func startMonitoring() {
     guard pollTimer == nil else { return }
     lastObservedChangeCount = board.changeCount
+    // Poll boundary (0.35s): two copies occurring within one poll interval leave only the latest pasteboard state.
     let timer = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { _ = self?.pollNow() }
+      MainActor.assumeIsolated { _ = self?.pollAsync() }
     }
     timer.tolerance = 0.1
     RunLoop.main.add(timer, forMode: .common)
@@ -135,9 +140,29 @@ import ImageIO
   }
 
   @discardableResult
+  func pollAsync(
+    frontmostOverride: (bundleID: String, name: String)? = nil
+  ) -> Bool {
+    guard let snapshot = captureSnapshot(frontmostOverride: frontmostOverride) else {
+      return false
+    }
+    store.enqueueSystemCopy(snapshot)
+    return true
+  }
+
+  @discardableResult
   func pollNow(
     frontmostOverride: (bundleID: String, name: String)? = nil
   ) -> ClipboardEntry? {
+    guard let snapshot = captureSnapshot(frontmostOverride: frontmostOverride) else {
+      return nil
+    }
+    return store.saveSystemCopySnapshotSync(snapshot)
+  }
+
+  private func captureSnapshot(
+    frontmostOverride: (bundleID: String, name: String)? = nil
+  ) -> ClipboardCaptureSnapshot? {
     guard captureSystemClipboard, !isPaused, suppressDepth == 0 else { return nil }
     let currentCount = board.changeCount
     guard currentCount != lastObservedChangeCount else { return nil }
@@ -218,21 +243,31 @@ import ImageIO
 
     guard !capturedItems.isEmpty, board.changeCount == currentCount else { return nil }
 
-    let flat = capturedItems.flatMap { $0 }
-    let analysis = ClipboardPlatformDetector.analyze(
+    let resolvedAppName =
+      source == frontBundleID ? (frontmostOverride?.name ?? frontmost?.localizedName ?? "") : ""
+    return ClipboardCaptureSnapshot(
       items: capturedItems,
       frontmostBundleID: source ?? "",
-      frontmostAppName: source == frontBundleID ? frontmostOverride?.name ?? frontmost?.localizedName ?? "" : "")
-    let thumbnailData = makeThumbnailPNG(from: flat)
-
-    return store.saveSystemCopy(
-      items: capturedItems,
-      analysis: analysis,
-      windowTitle: nil,
-      thumbnailData: thumbnailData)
+      frontmostAppName: resolvedAppName,
+      windowTitle: nil)
   }
 
   // MARK: - Voice Recording Capture
+
+  func recordVoiceAsync(
+    text: String,
+    mode: VoiceMode,
+    targetAppBundleID: String,
+    targetAppName: String,
+    recognitionID: Int64?
+  ) {
+    guard captureVoiceOutputs, !isPaused, !IsSecureEventInputEnabled(),
+      !shouldIgnoreSource(targetAppBundleID) else { return }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    store.enqueueVoiceEntry(
+      text: text, mode: mode, targetAppName: targetAppName, recognitionID: recognitionID)
+  }
 
   @discardableResult
   func recordVoice(
@@ -252,6 +287,11 @@ import ImageIO
       targetAppBundleID: targetAppBundleID,
       targetAppName: targetAppName,
       recognitionID: recognitionID)
+  }
+
+  func updateVoiceEntryAsync(recognitionID: Int64, text: String) {
+    guard captureVoiceOutputs, !isPaused else { return }
+    store.enqueueUpdateVoiceEntry(recognitionID: recognitionID, correctedText: text)
   }
 
   func updateVoiceEntry(recognitionID: Int64, text: String) {
@@ -434,31 +474,5 @@ import ImageIO
       || ["com.agilebits.", "com.1password.", "com.bitwarden.", "com.dashlane.",
           "com.apple.keychainaccess", "com.apple.passwords", "org.keepassxc.", "com.lastpass.", "com.keepersecurity."]
         .contains { id.hasPrefix($0) }
-  }
-
-  private func makeThumbnailPNG(from reps: [CapturedRepresentation]) -> Data? {
-    let imageTypes = ["public.png", "public.jpeg", "public.tiff", "com.compuserve.gif", "org.webmproject.webp", "public.heic"]
-    for uti in imageTypes {
-      guard let data = reps.first(where: { $0.uti == uti })?.data,
-        let source = CGImageSourceCreateWithData(data as CFData, nil)
-      else { continue }
-      let options: [CFString: Any] = [
-        kCGImageSourceCreateThumbnailFromImageAlways: true,
-        kCGImageSourceCreateThumbnailWithTransform: true,
-        kCGImageSourceThumbnailMaxPixelSize: 320,
-      ]
-      guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-        continue
-      }
-      let destData = NSMutableData()
-      guard let dest = CGImageDestinationCreateWithData(destData, "public.png" as CFString, 1, nil) else {
-        continue
-      }
-      CGImageDestinationAddImage(dest, cgImage, nil)
-      if CGImageDestinationFinalize(dest) {
-        return destData as Data
-      }
-    }
-    return nil
   }
 }

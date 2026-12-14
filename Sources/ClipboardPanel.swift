@@ -368,10 +368,11 @@ private struct ClipboardPanelView: View {
   }
 
   private func row(_ entry: ClipboardEntry, selected: Bool) -> some View {
-    HStack(spacing: 10) {
+    let _ = manager.store.thumbnailRevision
+    return HStack(spacing: 10) {
       ZStack {
         RoundedRectangle(cornerRadius: 7).fill(.primary.opacity(0.06))
-        if entry.contentKind == .image, let image = manager.store.loadThumbnail(for: entry) {
+        if entry.contentKind == .image, let image = manager.store.cachedThumbnail(for: entry) {
           Image(nsImage: image).resizable().scaledToFit()
         } else {
           Image(systemName: rowIcon(entry))
@@ -382,6 +383,11 @@ private struct ClipboardPanelView: View {
       .frame(width: 40, height: 40)
       .clipShape(RoundedRectangle(cornerRadius: 7))
       .accessibilityHidden(true)
+      .task(id: entry.thumbnailBlob) {
+        if entry.contentKind == .image {
+          manager.store.requestThumbnail(for: entry)
+        }
+      }
 
       VStack(alignment: .leading, spacing: 4) {
         Text(verbatim: rowText(entry))
@@ -449,8 +455,9 @@ struct ClipboardEntryRow: View {
   let entry: ClipboardEntry
 
   var body: some View {
+    let _ = manager.store.thumbnailRevision
     HStack(spacing: SettingsStyle.controlGap) {
-      if let thumb = manager.store.loadThumbnail(for: entry) {
+      if let thumb = manager.store.cachedThumbnail(for: entry) {
         Image(nsImage: thumb)
           .resizable().scaledToFill()
           .frame(width: 32, height: 32)
@@ -472,6 +479,9 @@ struct ClipboardEntryRow: View {
         }
         .settingsNote()
       }
+    }
+    .task(id: entry.thumbnailBlob) {
+      manager.store.requestThumbnail(for: entry)
     }
     .padding(.vertical, 5)
   }

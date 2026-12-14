@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 import Foundation
 
 @main struct ClipboardChecks {
-  @MainActor static func main() throws {
+  @MainActor static func main() async throws {
     let tempDir = FileManager.default.temporaryDirectory
       .appendingPathComponent("yuji-clipboard-checks-" + UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -496,6 +496,76 @@ import Foundation
     let recovered = ClipboardStore(at: ClipboardStore.versionedDatabaseURL(in: damaged))
     try check(recovered.saveVoiceEntry(text: "new", mode: .dictate,
       targetAppBundleID: "", targetAppName: "", recognitionID: nil) != nil, "missing blob blocked new writes")
+
+    // Async pipeline, hash-first thumbnail dedup, clearAll safety, and polling boundary checks
+    let asyncDir = tempDir.appendingPathComponent("async-checks", isDirectory: true)
+    try FileManager.default.createDirectory(at: asyncDir, withIntermediateDirectories: true)
+    let asyncSuite = "local.yuji.clipboard.async." + UUID().uuidString
+    let asyncDefaults = UserDefaults(suiteName: asyncSuite)!
+    defer { asyncDefaults.removePersistentDomain(forName: asyncSuite) }
+    let asyncBoard = NSPasteboard.withUniqueName()
+    defer { asyncBoard.releaseGlobally() }
+
+    let asyncManager = ClipboardManager(
+      databaseURL: asyncDir.appendingPathComponent("Clipboard.sqlite"),
+      board: asyncBoard,
+      defaults: asyncDefaults)
+    asyncManager.captureSystemClipboard = true
+
+    let pngBytes = makeLargePNG(width: 240, height: 180)
+    ClipboardManager.debugThumbnailBuildCount = 0
+    let imgItem1 = NSPasteboardItem()
+    imgItem1.setData(pngBytes, forType: .png)
+    asyncBoard.clearContents()
+    asyncBoard.writeObjects([imgItem1])
+    try check(asyncManager.pollAsync(frontmostOverride: ("com.apple.Preview", "Preview")),
+      "pollAsync did not enqueue first image")
+    await asyncManager.store.waitForIdle()
+    try check(ClipboardManager.debugThumbnailBuildCount == 1,
+      "Expected 1 thumbnail build for first image, got \(ClipboardManager.debugThumbnailBuildCount)")
+    try check(asyncManager.store.entries.count == 1 && asyncManager.store.entries[0].thumbnailBlob != nil,
+      "First async image entry missing thumbnail")
+    let seededEntryID = asyncManager.store.entries[0].id
+
+    // Duplicate PNG must skip thumbnail decoding/encoding completely
+    ClipboardManager.debugThumbnailBuildCount = 0
+    for _ in 0..<5 {
+      let dupItem = NSPasteboardItem()
+      dupItem.setData(pngBytes, forType: .png)
+      asyncBoard.clearContents()
+      asyncBoard.writeObjects([dupItem])
+      try check(asyncManager.pollAsync(frontmostOverride: ("com.apple.Preview", "Preview")),
+        "pollAsync did not enqueue duplicate image")
+    }
+    await asyncManager.store.waitForIdle()
+    try check(ClipboardManager.debugThumbnailBuildCount == 0,
+      "Duplicate image triggered \(ClipboardManager.debugThumbnailBuildCount) thumbnail builds (expected 0)")
+    try check(asyncManager.store.entries.count == 1 && asyncManager.store.entries[0].id == seededEntryID,
+      "Duplicate image did not deduplicate to existing entry")
+    try check(!asyncManager.store.loadPayload(for: seededEntryID).isEmpty,
+      "Read-only loadPayload returned empty after async writes")
+
+    // clearAll must prevent queued older async copies from resurrecting
+    for idx in 1...4 {
+      asyncBoard.clearContents()
+      asyncBoard.setString("burst-\(idx)", forType: .string)
+      _ = asyncManager.pollAsync(frontmostOverride: ("com.apple.TextEdit", "TextEdit"))
+    }
+    asyncManager.store.clearAll()
+    await asyncManager.store.waitForIdle()
+    try check(asyncManager.store.entries.isEmpty, "clearAll resurrected queued async copies")
+
+    // Polling boundary: A followed by B before a single poll retains only B
+    asyncBoard.clearContents()
+    asyncBoard.setString("boundary-first-A", forType: .string)
+    asyncBoard.clearContents()
+    asyncBoard.setString("boundary-second-B", forType: .string)
+    try check(asyncManager.pollAsync(frontmostOverride: ("com.apple.TextEdit", "TextEdit")),
+      "pollAsync missed latest pasteboard copy")
+    await asyncManager.store.waitForIdle()
+    try check(asyncManager.store.entries.count == 1
+      && asyncManager.store.entries[0].plainText == "boundary-second-B",
+      "Polling boundary failed to retain only the latest copy")
     print("PASS")
   }
 

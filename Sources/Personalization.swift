@@ -98,6 +98,7 @@ final class Lexicon: ObservableObject {
   @Published var storageError: String?
   var onCorrection: ((Int64, String) -> Void)?
   private var db: OpaquePointer?
+  private var stylesByApp: [String: [String]] = [:]
   init(at custom: URL? = nil) {
     do {
       let url = custom ?? Self.storageURL
@@ -105,6 +106,7 @@ final class Lexicon: ObservableObject {
         at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       guard sqlite3_open(url.path, &db) == SQLITE_OK else { throw VoiceError("无法打开本地词典。") }
       sqlite3_busy_timeout(db, 1000)
+      try? execute("PRAGMA journal_mode = WAL")
       try execute(
         "CREATE TABLE IF NOT EXISTS terms(id INTEGER PRIMARY KEY, word TEXT UNIQUE COLLATE NOCASE, heard TEXT NOT NULL DEFAULT '', app TEXT NOT NULL DEFAULT '', cues TEXT NOT NULL DEFAULT '', evidence INTEGER DEFAULT 1, manual INTEGER DEFAULT 0)"
       )
@@ -242,13 +244,20 @@ final class Lexicon: ObservableObject {
           count: Int(sqlite3_column_int(s, 5)), manual: sqlite3_column_int(s, 6) != 0))
     }
     terms = list
+    reloadStyles()
+  }
+  private func reloadStyles() {
+    var map: [String: [String]] = [:]
+    try? query("SELECT app, kind FROM style WHERE hits>=3") { s in
+      guard let appPtr = sqlite3_column_text(s, 0),
+        let kindPtr = sqlite3_column_text(s, 1)
+      else { return }
+      map[String(cString: appPtr), default: []].append(String(cString: kindPtr))
+    }
+    stylesByApp = map
   }
   func snapshot(app: String) -> Vocabulary {
-    var styles: [String] = []
-    try? query("SELECT kind FROM style WHERE app=? AND hits>=3", [app]) {
-      styles.append(String(cString: sqlite3_column_text($0, 0)))
-    }
-    return Vocabulary(terms: terms, styles: styles)
+    Vocabulary(terms: terms, styles: stylesByApp[app] ?? [])
   }
   func add(_ words: [String]) {
     do {
@@ -279,7 +288,10 @@ final class Lexicon: ObservableObject {
     try? execute("DELETE FROM terms WHERE id=?", [String(id)])
     reload()
   }
-  func forgetStyle() { try? execute("DELETE FROM style") }
+  func forgetStyle() {
+    try? execute("DELETE FROM style")
+    stylesByApp = [:]
+  }
   static func words(_ text: String) -> Set<String> {
     let tokenizer = NLTokenizer(unit: .word)
     tokenizer.string = text
@@ -363,6 +375,7 @@ final class Lexicon: ObservableObject {
       try? execute(
         "INSERT INTO style VALUES(?,?,1) ON CONFLICT(app,kind) DO UPDATE SET hits=hits+1",
         [app, style])
+      reloadStyles()
     }
     // Separate independent spelling changes when the sentence still lines up word for word.
     let pattern = #"[A-Za-z0-9_+-]+|[\p{Han}]+|\s+|."#
