@@ -808,6 +808,27 @@ enum ModelLibrary {
   }
   static var ready: Bool { ModelRole.allCases.allSatisfy { installed(directory($0)) } }
 
+  static func mtpCompanion(for writerDirectory: URL) -> URL? {
+    let env = ProcessInfo.processInfo.environment
+    guard env["YUJI_DISABLE_MTP"] != "1" else { return nil }
+    let candidates: [URL] = {
+      if let override = env["YUJI_MTP_DIR"], !override.isEmpty {
+        return [URL(fileURLWithPath: override, isDirectory: true)]
+      }
+      return [writerDirectory.appendingPathComponent("mtp", isDirectory: true)]
+    }()
+    for dir in candidates {
+      let config = dir.appendingPathComponent("config.json")
+      guard FileManager.default.fileExists(atPath: config.path),
+        ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).contains(where: {
+          $0.hasSuffix(".safetensors")
+        })
+      else { continue }
+      return dir
+    }
+    return nil
+  }
+
   static func scanSnapshot(
     library: URL = root, sets: URL = ModelLocation.root,
     activeSet: URL = ModelLocation.active(), catalogFile: URL = catalog,
@@ -1348,6 +1369,38 @@ actor ModelInstaller {
     }
     // Release the staging hard links in .downloads once committed so removing the model frees 100% disk space.
     Self.unlinkCommittedDownloads(linkedDownloads, in: parts, fm: fm)
+    if model.role == .writer,
+      let repo = model.repository,
+      repo == "mlx-community/Qwen3.5-9B-4bit"
+    {
+      await installMTPCompanionIfPossible(to: model.location.appendingPathComponent("mtp", isDirectory: true))
+    }
+  }
+
+  private func installMTPCompanionIfPossible(to destination: URL) async {
+    guard !fm.fileExists(atPath: destination.appendingPathComponent("model.safetensors").path) else {
+      return
+    }
+    let stage = destination.deletingLastPathComponent().appendingPathComponent(".mtp-" + UUID().uuidString)
+    defer { try? fm.removeItem(at: stage) }
+    do {
+      try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+      let companionRepo = "mlx-community/Qwen3.5-9B-MTP-4bit"
+      let rev = "222dfd2c23fc9518d7b817e4f8e0cb0571787489"
+      let base = URL(string: "https://huggingface.co/\(companionRepo)/resolve/\(rev)/")!
+      for file in ["config.json", "model.safetensors.index.json", "model.safetensors"] {
+        try Task.checkCancellation()
+        let (tmpURL, response) = try await Self.network.download(from: base.appendingPathComponent(file))
+        try checkDownload(response)
+        let target = stage.appendingPathComponent(file)
+        if fm.fileExists(atPath: target.path) { try? fm.removeItem(at: target) }
+        try fm.moveItem(at: tmpURL, to: target)
+      }
+      if fm.fileExists(atPath: destination.path) { try? fm.removeItem(at: destination) }
+      try fm.moveItem(at: stage, to: destination)
+    } catch {
+      // Best-effort acceleration companion; base Writer works identically without it.
+    }
   }
 
   private static func unlinkCommittedDownloads(_ files: [URL], in downloads: URL, fm: FileManager) {

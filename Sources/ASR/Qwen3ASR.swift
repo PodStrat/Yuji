@@ -5,6 +5,7 @@
 // Created by Prince Canuma on 06/02/2026.
 //
 
+import CoreML
 import Foundation
 import MLX
 import MLXNN
@@ -223,12 +224,129 @@ class Qwen3ASRAudioEncoderLayer: Module {
     }
 }
 
+// MARK: - CoreML Neural Engine Audio Encoder
+
+public final class CoreMLAudioEncoder {
+    let model: MLModel
+    let dModel: Int
+    let outputDim: Int
+    let maxWindowLen: Int
+
+    private let hiddenArray: MLMultiArray
+    private let maskArray: MLMultiArray
+    private let hStrideRow: Int
+    private let mStrideCol: Int
+
+    init?(directory: URL, dModel: Int, outputDim: Int, maxWindowLen: Int = 104) {
+        guard ProcessInfo.processInfo.environment["YUJI_DISABLE_COREML_ANE"] != "1" else {
+            return nil
+        }
+        let compiledURL = directory.appendingPathComponent("audio_encoder_ane.mlmodelc", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: compiledURL.path) else {
+            return nil
+        }
+        let config = MLModelConfiguration()
+        config.computeUnits = .all
+        guard let loaded = try? MLModel(contentsOf: compiledURL, configuration: config),
+              let hiddenArray = try? MLMultiArray(
+                shape: [1, NSNumber(value: maxWindowLen), NSNumber(value: dModel)], dataType: .float16),
+              let maskArray = try? MLMultiArray(
+                shape: [1, 1, 1, NSNumber(value: maxWindowLen)], dataType: .float16),
+              hiddenArray.strides.count >= 3,
+              hiddenArray.strides[2].intValue == 1,
+              maskArray.strides.count >= 4
+        else {
+            return nil
+        }
+        self.model = loaded
+        self.dModel = dModel
+        self.outputDim = outputDim
+        self.maxWindowLen = maxWindowLen
+        self.hiddenArray = hiddenArray
+        self.maskArray = maskArray
+        self.hStrideRow = hiddenArray.strides[1].intValue
+        self.mStrideCol = maskArray.strides[3].intValue
+    }
+
+    func encode(window: MLXArray, actualLen: Int) -> MLXArray? {
+        guard actualLen > 0, actualLen <= maxWindowLen else { return nil }
+        let inputData = window.asType(.float16).asData(access: .copy).data
+        let expectedBytes = actualLen * dModel * MemoryLayout<Float16>.size
+        guard inputData.count >= expectedBytes else { return nil }
+
+        let hPtr = hiddenArray.dataPointer.assumingMemoryBound(to: Float16.self)
+        inputData.withUnsafeBytes { raw in
+            guard let srcBase = raw.baseAddress?.assumingMemoryBound(to: Float16.self) else { return }
+            if hStrideRow == dModel {
+                memcpy(hPtr, srcBase, expectedBytes)
+            } else {
+                let rowBytes = dModel * MemoryLayout<Float16>.size
+                for row in 0..<actualLen {
+                    memcpy(hPtr.advanced(by: row * hStrideRow), srcBase.advanced(by: row * dModel), rowBytes)
+                }
+            }
+        }
+        if actualLen < maxWindowLen {
+            if hStrideRow == dModel {
+                let tailCount = (maxWindowLen - actualLen) * dModel
+                hPtr.advanced(by: actualLen * dModel).initialize(repeating: Float16(0), count: tailCount)
+            } else {
+                for row in actualLen..<maxWindowLen {
+                    hPtr.advanced(by: row * hStrideRow).initialize(repeating: Float16(0), count: dModel)
+                }
+            }
+        }
+
+        let mPtr = maskArray.dataPointer.assumingMemoryBound(to: Float16.self)
+        let zero = Float16(0)
+        let masked = Float16(-1e4)
+        for col in 0..<actualLen {
+            mPtr[col * mStrideCol] = zero
+        }
+        for col in actualLen..<maxWindowLen {
+            mPtr[col * mStrideCol] = masked
+        }
+
+        guard let features = try? MLDictionaryFeatureProvider(dictionary: [
+            "hidden_states": MLFeatureValue(multiArray: hiddenArray),
+            "attn_mask": MLFeatureValue(multiArray: maskArray),
+        ]),
+              let prediction = try? model.prediction(from: features),
+              let outArray = prediction.featureValue(for: "audio_features")?.multiArrayValue,
+              outArray.dataType == .float16,
+              outArray.strides.count >= 3,
+              outArray.strides[2].intValue == 1
+        else {
+            return nil
+        }
+
+        let outRowStride = outArray.strides[1].intValue
+        let outPtr = outArray.dataPointer.assumingMemoryBound(to: Float16.self)
+        if outRowStride == outputDim {
+            let totalBytes = actualLen * outputDim * MemoryLayout<Float16>.size
+            return MLXArray(UnsafeRawBufferPointer(start: outPtr, count: totalBytes), [actualLen, outputDim], type: Float16.self)
+        }
+        var packed = [Float16](repeating: 0, count: actualLen * outputDim)
+        let rowBytes = outputDim * MemoryLayout<Float16>.size
+        packed.withUnsafeMutableBytes { dstRaw in
+            guard let dstBase = dstRaw.baseAddress?.assumingMemoryBound(to: Float16.self) else { return }
+            for row in 0..<actualLen {
+                memcpy(dstBase.advanced(by: row * outputDim), outPtr.advanced(by: row * outRowStride), rowBytes)
+            }
+        }
+        return packed.withUnsafeBytes { raw in
+            MLXArray(raw, [actualLen, outputDim], type: Float16.self)
+        }
+    }
+}
+
 // MARK: - Audio Encoder
 
 public class Qwen3ASRAudioEncoder: Module {
     let config: Qwen3AudioEncoderConfig
     let nWindow: Int
     let nWindowInfer: Int
+    var coremlEncoder: CoreMLAudioEncoder?
 
     @ModuleInfo(key: "conv2d1") var conv2d1: Conv2d
     @ModuleInfo(key: "conv2d2") var conv2d2: Conv2d
@@ -241,11 +359,12 @@ public class Qwen3ASRAudioEncoder: Module {
 
     let positionalEmbedding: Qwen3ASRSinusoidalPE
 
-    public init(_ config: Qwen3AudioEncoderConfig) {
+    public init(_ config: Qwen3AudioEncoderConfig, coremlEncoder: CoreMLAudioEncoder? = nil) {
         self.config = config
         let embedDim = config.dModel
         self.nWindow = config.nWindow
         self.nWindowInfer = config.nWindowInfer
+        self.coremlEncoder = coremlEncoder
 
         // Conv2d frontend: input is [batch, mel_bins, time, 1]
         self._conv2d1.wrappedValue = Conv2d(
@@ -280,9 +399,9 @@ public class Qwen3ASRAudioEncoder: Module {
             length: config.maxSourcePositions, channels: embedDim
         )
 
-        self._layers.wrappedValue = (0..<config.encoderLayers).map { _ in
-            Qwen3ASRAudioEncoderLayer(config)
-        }
+        self._layers.wrappedValue = coremlEncoder != nil
+            ? []
+            : (0..<config.encoderLayers).map { _ in Qwen3ASRAudioEncoderLayer(config) }
         self._lnPost.wrappedValue = LayerNorm(dimensions: embedDim)
         self._proj1.wrappedValue = Linear(embedDim, embedDim)
         self._proj2.wrappedValue = Linear(embedDim, config.outputDim)
@@ -352,8 +471,8 @@ public class Qwen3ASRAudioEncoder: Module {
         // Compute output lengths after CNN for each chunk
         let featureLensAfterCnnValues = chunkLengths.map(featureLengthAfterConvStem)
 
-        // Process Conv2d layers in small batches to keep peak Metal buffer footprint low.
-        let convBatchSize = 16
+        // Process Conv2d layers in bounded batches to keep peak Metal buffer footprint low.
+        let convBatchSize = MemoryProfile.shared.physicalBytes > 16 * 1024 * 1024 * 1024 ? 32 : 16
         var hiddenList: [MLXArray] = []
         var chunkIdx = 0
 
@@ -404,8 +523,39 @@ public class Qwen3ASRAudioEncoder: Module {
             chunksPerWindow: chunksPerWindow
         )
 
-        // Extract windows and group by length for batched processing
         let seqLen = hiddenStates.dim(0)
+        if let ane = coremlEncoder {
+            eval(hiddenStates)
+            var aneOutputs: [MLXArray] = []
+            aneOutputs.reserveCapacity(windowLengths.count + 1)
+            var offset = 0
+            var failedANE = false
+            for winLen in windowLengths {
+                let end = min(offset + winLen, seqLen)
+                guard offset < end else { continue }
+                let actualLen = end - offset
+                if let encoded = ane.encode(window: hiddenStates[offset..<end], actualLen: actualLen) {
+                    aneOutputs.append(encoded)
+                } else {
+                    failedANE = true
+                    break
+                }
+                offset = end
+            }
+            if !failedANE && offset < seqLen {
+                let actualLen = seqLen - offset
+                if let encoded = ane.encode(window: hiddenStates[offset..<seqLen], actualLen: actualLen) {
+                    aneOutputs.append(encoded)
+                } else {
+                    failedANE = true
+                }
+            }
+            if !failedANE, !aneOutputs.isEmpty {
+                return MLX.concatenated(aneOutputs, axis: 0)
+            }
+        }
+
+        // Extract windows and group by length for batched processing
         var windowsByLen: [Int: [(index: Int, data: MLXArray)]] = [:]
         var windowOffset = 0
         var windowIndex = 0
@@ -424,7 +574,7 @@ public class Qwen3ASRAudioEncoder: Module {
         }
 
         // Process each size-group through all transformer layers in bounded window batches.
-        let encoderBatchSize = 4
+        let encoderBatchSize = MemoryProfile.shared.physicalBytes > 16 * 1024 * 1024 * 1024 ? 8 : 4
         let totalWindowBatches = windowsByLen.values.reduce(0) {
             $0 + (($1.count + encoderBatchSize - 1) / encoderBatchSize)
         }
@@ -681,7 +831,11 @@ public class Qwen3ASRModel: Module {
     /// Sample rate expected by the model (16kHz).
     public let sampleRate: Int = 16000
 
-    public init(_ config: Qwen3ASRConfig, useCalibratedDecoder: Bool = false) {
+    public init(
+        _ config: Qwen3ASRConfig,
+        useCalibratedDecoder: Bool = false,
+        coremlEncoder: CoreMLAudioEncoder? = nil
+    ) {
         self.config = config
         self.useCalibratedDecoder = useCalibratedDecoder
         spectrogram = MelSpectrogram(
@@ -689,7 +843,7 @@ public class Qwen3ASRModel: Module {
             nMels: config.audioConfig.numMelBins, melScale: .slaney, hannPeriodic: true
         )
 
-        self._audioTower.wrappedValue = Qwen3ASRAudioEncoder(config.audioConfig)
+        self._audioTower.wrappedValue = Qwen3ASRAudioEncoder(config.audioConfig, coremlEncoder: coremlEncoder)
         self._model.wrappedValue = Qwen3ASRTextModel(config.textConfig)
 
         if config.textConfig.tieWordEmbeddings {
@@ -993,16 +1147,24 @@ public class Qwen3ASRModel: Module {
         context: String,
         shouldContinue: (() -> Bool)? = nil
     ) throws -> (text: String, language: String?) {
-        func decode(_ samples: MLXArray, language: String?, checkRepeatedWord: Bool = true) throws -> DecodedChunk {
+        func decode(
+            _ samples: MLXArray,
+            language: String?,
+            checkRepeatedWord: Bool = true,
+            precomputedFeatures: (audioFeatures: MLXArray, numAudioTokens: Int)? = nil
+        ) throws -> DecodedChunk {
             try decodeChunk(audio: samples, maxTokens: maxTokens, context: context, language: language,
-                checkRepeatedWord: useCalibratedDecoder && checkRepeatedWord, shouldContinue: shouldContinue)
+                checkRepeatedWord: useCalibratedDecoder && checkRepeatedWord,
+                precomputedFeatures: precomputedFeatures,
+                shouldContinue: shouldContinue)
         }
         var result = try decode(audio, language: nil)
         if shouldContinue?() == false {
             return ("", nil)
         }
         if result.triedMixedLanguage && SpeechTextPolicy.retryEnglishAfterAmbiguousHeader(result.text) {
-            let english = try decode(audio, language: "English")
+            let cached = result.cachedFeatures
+            let english = try decode(audio, language: "English", precomputedFeatures: cached)
             if SpeechTextPolicy.acceptEnglishRetry(english.text, original: result.text) { result = english }
         }
         if shouldContinue?() == false {
@@ -1029,6 +1191,7 @@ public class Qwen3ASRModel: Module {
         let language: String?
         let triedMixedLanguage: Bool
         let polarityAlternative: String?
+        let cachedFeatures: (audioFeatures: MLXArray, numAudioTokens: Int)?
     }
 
     private func projectLastToken(_ hiddenStates: MLXArray) -> MLXArray {
@@ -1041,7 +1204,12 @@ public class Qwen3ASRModel: Module {
     }
 
     private func decodeChunk(
-        audio: MLXArray, maxTokens: Int, context: String, language: String?, checkRepeatedWord: Bool,
+        audio: MLXArray,
+        maxTokens: Int,
+        context: String,
+        language: String?,
+        checkRepeatedWord: Bool,
+        precomputedFeatures: (audioFeatures: MLXArray, numAudioTokens: Int)? = nil,
         shouldContinue: (() -> Bool)? = nil
     ) throws -> DecodedChunk {
         try Task.checkCancellation()
@@ -1052,7 +1220,16 @@ public class Qwen3ASRModel: Module {
         let eosTokenIds = [151645, 151643]
         let prefillStepSize = 2048
 
-        let (inputFeatures, numAudioTokens) = preprocessSingleAudio(audio)
+        let numAudioTokens: Int
+        let audioFeatures: MLXArray
+        if let precomputedFeatures {
+            audioFeatures = precomputedFeatures.audioFeatures
+            numAudioTokens = precomputedFeatures.numAudioTokens
+        } else {
+            let (inputFeatures, count) = preprocessSingleAudio(audio)
+            numAudioTokens = count
+            audioFeatures = getAudioFeatures(inputFeatures, featureAttentionMask: nil)
+        }
         let (inputIds, tokenIds) = buildPromptWithTokenIds(
             numAudioTokens: numAudioTokens,
             context: context,
@@ -1060,7 +1237,6 @@ public class Qwen3ASRModel: Module {
         )
 
         let inputsEmbeds: MLXArray = {
-            let audioFeatures = getAudioFeatures(inputFeatures, featureAttentionMask: nil)
             let embeds = model.embedTokens(inputIds)
             return mergeAudioFeatures(
                 inputsEmbeds: embeds,
@@ -1097,11 +1273,11 @@ public class Qwen3ASRModel: Module {
         }
 
         let firstLast = firstLogits[0..., -1, 0...]
-        var prevTokenArr = firstLast.argMax(axis: -1)
-        asyncEval(prevTokenArr)
+        var curTokenArr = firstLast.argMax(axis: -1)
+        asyncEval(curTokenArr)
 
         if shouldContinue?() == false {
-            return DecodedChunk(text: "", language: nil, triedMixedLanguage: false, polarityAlternative: nil)
+            return DecodedChunk(text: "", language: nil, triedMixedLanguage: false, polarityAlternative: nil, cachedFeatures: nil)
         }
 
         var generatedTokens: [Int] = []
@@ -1110,20 +1286,33 @@ public class Qwen3ASRModel: Module {
         var previousLogits: MLXArray?
         var polarityAlternative: (index: Int, token: Int)?
 
-        // AR loop with asyncEval pipelining: while CPU is consuming token N
-        // (item() blocks briefly), GPU computes token N+1 in the background.
+        // Pipelined AR loop: submit GPU forward pass for step t+1 before blocking on .item() for step t.
         for tokenIndex in 0..<maxTokens {
-            let prevTokenInt = prevTokenArr.item(Int.self)
+            let needCalibratedHeaderCheck = tokenIndex == 0 && useCalibratedDecoder && language == nil
+            var nextLast: MLXArray?
+            var nextTokenArr: MLXArray?
+
+            if !needCalibratedHeaderCheck && tokenIndex < maxTokens - 1 {
+                let nextInArr = curTokenArr.asType(.int32).reshaped([1, 1])
+                let nextLogits = callAsFunction(inputIds: nextInArr, cache: cache)
+                let slice = nextLogits[0..., -1, 0...]
+                let argmaxArr = slice.argMax(axis: -1)
+                asyncEval(argmaxArr)
+                nextLast = slice
+                nextTokenArr = argmaxArr
+            }
+
+            let curTokenInt = curTokenArr.item(Int.self)
             try Task.checkCancellation()
 
-            if eosTokenIds.contains(prevTokenInt) {
+            if eosTokenIds.contains(curTokenInt) {
                 break
             }
-            if checkRepeatedWord, polarityAlternative == nil, prevTokenInt == generatedTokens.last,
-               let previousLogits, let token = competingNegation(previousLogits, selected: prevTokenInt, tokenizer: tokenizer) {
+            if checkRepeatedWord, polarityAlternative == nil, curTokenInt == generatedTokens.last,
+               let previousLogits, let token = competingNegation(previousLogits, selected: curTokenInt, tokenizer: tokenizer) {
                 polarityAlternative = (generatedTokens.count - 1, token)
             }
-            generatedTokens.append(prevTokenInt)
+            generatedTokens.append(curTokenInt)
 
             // Stop decoding when it loops over a small set of tokens.
             if generatedTokens.count >= 24, Set(generatedTokens.suffix(24)).count <= 3 {
@@ -1134,25 +1323,30 @@ public class Qwen3ASRModel: Module {
                 break
             }
 
-            let nextInArr = MLXArray([Int32(prevTokenInt)]).expandedDimensions(axis: 0)
-            let nextLogits = callAsFunction(inputIds: nextInArr, cache: cache)
-            let nextLast = nextLogits[0..., -1, 0...]
-            var nextTokenArr = nextLast.argMax(axis: -1)
-            if tokenIndex == 0, useCalibratedDecoder, language == nil, prevTokenInt == tokenizer.convertTokenToId("language"),
-               let english = tokenizer.convertTokenToId("ĠEnglish"), let chinese = tokenizer.convertTokenToId("ĠChinese"),
-               nextTokenArr.item(Int.self) == english,
-               (nextLast[0, english] - nextLast[0, chinese]).item(Float.self) <= log(Float(100)) {
-                // An ambiguous English header can translate code-switching before the words are emitted.
-                nextTokenArr = MLXArray([Int32(chinese)])
-                triedMixedLanguage = true
+            if needCalibratedHeaderCheck {
+                let nextInArr = MLXArray([Int32(curTokenInt)]).expandedDimensions(axis: 0)
+                let nextLogits = callAsFunction(inputIds: nextInArr, cache: cache)
+                let slice = nextLogits[0..., -1, 0...]
+                var argmaxArr = slice.argMax(axis: -1)
+                if curTokenInt == tokenizer.convertTokenToId("language"),
+                   let english = tokenizer.convertTokenToId("ĠEnglish"),
+                   let chinese = tokenizer.convertTokenToId("ĠChinese"),
+                   argmaxArr.item(Int.self) == english,
+                   (slice[0, english] - slice[0, chinese]).item(Float.self) <= log(Float(100)) {
+                    // An ambiguous English header can translate code-switching before the words are emitted.
+                    argmaxArr = MLXArray([Int32(chinese)])
+                    triedMixedLanguage = true
+                }
+                asyncEval(argmaxArr)
+                nextLast = slice
+                nextTokenArr = argmaxArr
             }
+
             if checkRepeatedWord {
                 previousLogits = currentLogits
                 currentLogits = nextLast
             }
-            asyncEval(nextTokenArr)
-
-            prevTokenArr = nextTokenArr
+            curTokenArr = nextTokenArr!
 
             if tokenIndex > 0 && tokenIndex % 256 == 0 {
                 GPU.clearCache()
@@ -1166,8 +1360,10 @@ public class Qwen3ASRModel: Module {
             generatedTokens[alternative.index] = alternative.token
             return parseGeneratedChunk(tokenizer.decode(tokens: generatedTokens), forcedLanguage: language).text
         }
+        let cachedFeatures = triedMixedLanguage ? (audioFeatures, numAudioTokens) : nil
         return DecodedChunk(text: parsed.text, language: parsed.language,
-            triedMixedLanguage: triedMixedLanguage, polarityAlternative: alternativeText)
+            triedMixedLanguage: triedMixedLanguage, polarityAlternative: alternativeText,
+            cachedFeatures: cachedFeatures)
     }
 
 
@@ -1223,8 +1419,13 @@ public class Qwen3ASRModel: Module {
         // Get per-layer quantization
         let perLayerQuantization = config.perLayerQuantization
 
+        let ane: CoreMLAudioEncoder? = (config.audioConfig.nWindow == 50 && config.audioConfig.nWindowInfer == 800)
+            ? CoreMLAudioEncoder(
+                directory: modelDir, dModel: config.audioConfig.dModel, outputDim: config.audioConfig.outputDim)
+            : nil
+
         // Create model
-        let model = Qwen3ASRModel(config, useCalibratedDecoder: useCalibratedDecoder)
+        let model = Qwen3ASRModel(config, useCalibratedDecoder: useCalibratedDecoder, coremlEncoder: ane)
 
         // The installer prepares tokenizer.json for repositories that only ship BPE files.
         guard FileManager.default.fileExists(atPath:modelDir.appendingPathComponent("tokenizer.json").path) else {throw VoiceError("语音分词器不完整，请在模型管理中重新准备模型。")}
@@ -1245,8 +1446,11 @@ public class Qwen3ASRModel: Module {
             }
 
             let skipLmHead = config.textConfig.tieWordEmbeddings
-            let sanitizedWeights = Qwen3ASRModel.sanitize(weights: weights, skipLmHead: skipLmHead)
+            var sanitizedWeights = Qwen3ASRModel.sanitize(weights: weights, skipLmHead: skipLmHead)
             weights.removeAll()
+            if ane != nil {
+                sanitizedWeights = sanitizedWeights.filter { !$0.key.hasPrefix("audio_tower.layers.") }
+            }
 
             if perLayerQuantization != nil {
                 quantize(model: model) { path, module in
@@ -1264,6 +1468,13 @@ public class Qwen3ASRModel: Module {
 
             try model.update(parameters: ModuleParameters.unflattened(sanitizedWeights), verify: .all)
         }()
+
+        if ane == nil, ProcessInfo.processInfo.environment["YUJI_ENABLE_ASR_ENC_Q8"] == "1" {
+            MLXNN.quantize(model: model.audioTower, groupSize: 64, bits: 8) { _, module in
+                module is Linear
+            }
+        }
+
         eval(model)
         GPU.clearCache()
 

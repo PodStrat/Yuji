@@ -160,12 +160,18 @@ run_group "Group E1: P50/P95 Clipboard, Models UI, Hotkey UI, Stop-to-Draft & Ca
 
 if [[ "$FULL" == "1" ]]; then
   run_group "Group E2: Full 100-case ASR100 Benchmark" bash -c '
-    python3 -B - "'"$ROOT"'" "'"$APP_BIN"'" "'"$OUT_DIR"'" <<PY
+    runner=(python3 -B)
+    if ! python3 -c "import opencc" 2>/dev/null && command -v uv >/dev/null 2>&1; then
+      runner=(uv run --no-project --with opencc-python-reimplemented python3 -B)
+    fi
+    "${runner[@]}" - "'"$ROOT"'" "'"$APP_BIN"'" "'"$OUT_DIR"'" <<PY
 import json, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 root = Path(sys.argv[1])
 app_bin = sys.argv[2]
 out_dir = Path(sys.argv[3])
+asr_dir = out_dir / "asr100"
+asr_dir.mkdir(parents=True, exist_ok=True)
 sys.path.insert(0, str(root / "benchmark/ASR100"))
 from score import load_cases, score_run
 
@@ -181,11 +187,11 @@ with tempfile.TemporaryDirectory() as td:
     manifest = td_path / "manifest.json"
     manifest.write_text(json.dumps(entries))
     raw_out = subprocess.check_output([app_bin, "--evaluate", str(manifest)], text=True)
-preds = [json.loads(line) for line in raw_out.splitlines() if line.strip()]
-(out_dir / "asr100_predictions.jsonl").write_text(raw_out)
-score = score_run(preds, cases)
-(out_dir / "asr100_summary.json").write_text(json.dumps(score["summary"], ensure_ascii=False, indent=2))
-print("ASR100 full summary:", json.dumps(score["summary"], ensure_ascii=False))
+(asr_dir / "predictions.jsonl").write_text(raw_out)
+summary = score_run(asr_dir)
+overall = summary["overall"]
+(out_dir / "asr100_summary.json").write_text(json.dumps(overall, ensure_ascii=False, indent=2))
+print("ASR100 full summary:", json.dumps(overall, ensure_ascii=False))
 PY
   '
 fi

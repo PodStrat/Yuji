@@ -150,6 +150,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
 private struct SettingsView: View {
   let owner: VoiceApp
   @ObservedObject var selection: SettingsSelection
+  @State private var visitedPanes: Set<SettingsPane> = []
 
   var body: some View {
     HStack(spacing: 0) {
@@ -167,7 +168,15 @@ private struct SettingsView: View {
       detail
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
-    .onChange(of: selection.pane) { owner.keys.endEditing() }
+    .onAppear {
+      visitedPanes.insert(selection.pane)
+      if selection.pane == .models { owner.modelSettings.ensureLoaded() }
+    }
+    .onChange(of: selection.pane) { _, pane in
+      visitedPanes.insert(pane)
+      if pane == .models { owner.modelSettings.ensureLoaded() }
+      owner.keys.endEditing()
+    }
   }
 
   private func paneRows(_ panes: [SettingsPane]) -> some View {
@@ -179,7 +188,20 @@ private struct SettingsView: View {
   }
 
   @ViewBuilder private var detail: some View {
-    switch selection.pane {
+    ZStack(alignment: .topLeading) {
+      ForEach(SettingsPane.allCases) { pane in
+        if pane == selection.pane || visitedPanes.contains(pane) {
+          paneView(pane)
+            .opacity(selection.pane == pane ? 1 : 0)
+            .allowsHitTesting(selection.pane == pane)
+            .accessibilityHidden(selection.pane != pane)
+        }
+      }
+    }
+  }
+
+  @ViewBuilder private func paneView(_ pane: SettingsPane) -> some View {
+    switch pane {
     case .permissions:
       HelpView(
         owner: owner,
@@ -189,7 +211,6 @@ private struct SettingsView: View {
       )
     case .models:
       ModelSettingsView(settings: owner.modelSettings, owner: owner)
-        .onAppear { owner.modelSettings.ensureLoaded() }
     case .shortcuts:
       ShortcutSettings(keys: owner.keys, owner: owner)
     case .dictionary:
