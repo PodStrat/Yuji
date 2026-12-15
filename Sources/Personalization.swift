@@ -42,6 +42,9 @@ struct RecognitionEntry: Identifiable {
 struct Vocabulary {
   var terms: [Term]
   var styles: [String]
+  var profileTerms: [String] = []
+  var profileMemory: String = ""
+  var profileDomains: String = ""
   private func ranked(_ candidates: [Term], app: String, text: String, tokens: Set<String>) -> [Term] {
     let folded = text.lowercased()
     let weighted = candidates.map { t -> (term: Term, weight: Int) in
@@ -58,36 +61,413 @@ struct Vocabulary {
     }.map(\.term)
   }
   func recognitionTerms(app: String, context: String) -> [String] {
-    guard !terms.isEmpty else { return [] }
-    let tokens = Lexicon.words(context)
-    // Reserve a few slots for newly learned names even in a blank editor or another app.
-    let recent = terms.lazy.filter { !$0.heard.isEmpty }.prefix(4)
-    let candidates = terms.filter { term in
-      term.manual || !term.cues.isDisjoint(with: tokens) || (term.app == app && term.count >= 2)
+    var result: [String] = []
+    var seenWords = Set<String>()
+    func appendWord(_ word: String) {
+      let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+      let key = trimmed.lowercased()
+      guard !key.isEmpty, seenWords.insert(key).inserted else { return }
+      result.append(trimmed)
     }
-    let relevant = ranked(candidates, app: app, text: context, tokens: tokens)
-    var seen = Set<Int64>()
-    return (Array(recent) + relevant).filter { seen.insert($0.id).inserted }.prefix(48).map(\.word)
+    if !terms.isEmpty {
+      let tokens = Lexicon.words(context)
+      // Reserve a few slots for newly learned names even in a blank editor or another app.
+      let recent = terms.lazy.filter { !$0.heard.isEmpty }.prefix(4)
+      let candidates = terms.filter { term in
+        term.manual || !term.cues.isDisjoint(with: tokens) || (term.app == app && term.count >= 2)
+      }
+      let relevant = ranked(candidates, app: app, text: context, tokens: tokens)
+      var seenIDs = Set<Int64>()
+      for term in (Array(recent) + relevant) where seenIDs.insert(term.id).inserted {
+        appendWord(term.word)
+        if result.count >= 48 { return result }
+      }
+    }
+    for term in profileTerms.prefix(20) {
+      appendWord(term)
+      if result.count >= 48 { break }
+    }
+    return result
   }
-  func hints(app: String, text: String, includeManual: Bool = false) -> String {
-    guard !terms.isEmpty else { return styles.joined(separator: "\n") }
-    let context = Lexicon.words(text)
-    let relevant = terms.filter { t in
-      // Offer manual spellings even when ASR missed the word. Learned substitutions
-      // still need matching context. Rank actual mentions ahead of suggestions.
-      (includeManual && t.manual)
-        || text.localizedCaseInsensitiveContains(t.word)
-        || (!t.heard.isEmpty && text.localizedCaseInsensitiveContains(t.heard)
-          && (!t.cues.isDisjoint(with: context)
-            || t.heard.caseInsensitiveCompare(t.word) == .orderedSame))
+  func hints(
+    app: String, text: String, includeManual: Bool = false, includeStyleMemory: Bool = true
+  ) -> String {
+    var lines: [String] = []
+    var seenWords = Set<String>()
+    if !terms.isEmpty {
+      let context = Lexicon.words(text)
+      let relevant = terms.filter { t in
+        // Offer manual spellings even when ASR missed the word. Learned substitutions
+        // still need matching context. Rank actual mentions ahead of suggestions.
+        (includeManual && t.manual)
+          || text.localizedCaseInsensitiveContains(t.word)
+          || (!t.heard.isEmpty && text.localizedCaseInsensitiveContains(t.heard)
+            && (!t.cues.isDisjoint(with: context)
+              || t.heard.caseInsensitiveCompare(t.word) == .orderedSame))
+      }
+      let candidates = ranked(relevant, app: app, text: text, tokens: context).prefix(12)
+      for t in candidates {
+        seenWords.insert(t.word.lowercased())
+        lines.append(
+          t.heard.isEmpty || (includeManual && t.manual)
+            ? "Preferred spelling: " + t.word
+            : "In this context the user previously corrected " + t.heard + " to " + t.word)
+      }
     }
-    let candidates = ranked(relevant, app: app, text: text, tokens: context).prefix(12)
-    return
-      (candidates.map { t in
-        t.heard.isEmpty || (includeManual && t.manual)
-          ? "Preferred spelling: " + t.word
-          : "In this context the user previously corrected " + t.heard + " to " + t.word
-      } + styles).joined(separator: "\n")
+    if !profileTerms.isEmpty {
+      for matched in Self.matchingProfileTerms(profileTerms, in: text, excluding: seenWords).prefix(6) {
+        seenWords.insert(matched.word.lowercased())
+        if let heard = matched.heard {
+          if includeStyleMemory {
+            lines.append("同音术语参考：若语境符合，可将「\(heard)」写作「\(matched.word)」")
+          } else {
+            lines.append("If context fits, \(heard) refers to \(matched.word)")
+          }
+        } else {
+          lines.append("Preferred spelling: " + matched.word)
+        }
+      }
+    }
+    lines += styles
+    if includeStyleMemory {
+      let memory = profileMemory.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !memory.isEmpty {
+        lines.append("语言偏好：" + memory)
+      }
+    } else {
+      let domains = profileDomains.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !domains.isEmpty {
+        lines.append("Domain terminology context (only disambiguate matching domain terms; keep natural everyday phrasing otherwise): " + domains)
+      }
+    }
+    return lines.joined(separator: "\n")
+  }
+
+  private static let spokenLetterReadings: [Character: Set<String>] = [
+    "a": ["ai", "ei", "a"],
+    "b": ["bi"],
+    "c": ["xi", "sai", "si"],
+    "d": ["di"],
+    "e": ["yi"],
+    "f": ["ai", "fu", "efu", "aifu"],
+    "g": ["ji"],
+    "h": ["ei", "ai", "qi", "chi"],
+    "i": ["ai"],
+    "j": ["jie", "zhei"],
+    "k": ["kei", "kai"],
+    "l": ["ai", "le", "ao", "er"],
+    "m": ["ai", "mu", "en"],
+    "n": ["en"],
+    "o": ["ou", "o"],
+    "p": ["pi"],
+    "q": ["qiu"],
+    "r": ["a", "er"],
+    "s": ["si", "ai", "aisi"],
+    "t": ["ti"],
+    "u": ["you"],
+    "v": ["wei"],
+    "w": ["da"],
+    "x": ["ai", "ke", "si"],
+    "y": ["wai"],
+    "z": ["zei", "zi"],
+  ]
+
+  private struct ProfileTermMatch {
+    let word: String
+    let heard: String?
+  }
+
+  private static let maxHanWindowTextLength = 1200
+
+  private static func matchingProfileTerms(
+    _ terms: [String], in text: String, excluding: Set<String>
+  ) -> [ProfileTermMatch] {
+    let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedText.isEmpty else { return [] }
+
+    // Precompute clean ASCII technical words (preserving leading '@', never swallowing trailing '.' or '-') and bounded Han windows once per utterance.
+    let asciiWords: [(raw: String, lower: String, sound: String)] =
+      BilingualText.matches(#"(?<![A-Za-z0-9_])@?[A-Za-z][A-Za-z0-9_+#]*(?:[.-][A-Za-z0-9_+#]+)*"#, trimmedText).compactMap { match in
+        let raw = (trimmedText as NSString).substring(with: match.range)
+        let stripped = raw.hasPrefix("@") ? String(raw.dropFirst()) : raw
+        guard (2...34).contains(stripped.count) else { return nil }
+        let lower = stripped.lowercased()
+        return (raw, lower, Lexicon.phonetic(lower))
+      }
+
+    var hanWindowsByLength: [Int: [(chunk: String, latin: String, sound: String, syllables: [String])]] = [:]
+    if trimmedText.count <= Self.maxHanWindowTextLength {
+      let hanRuns = BilingualText.matches(#"[\p{Han}]{2,}"#, trimmedText).map {
+        Array((trimmedText as NSString).substring(with: $0.range))
+      }
+      var charPinyinCache: [Character: String] = [:]
+      func charPinyin(_ c: Character) -> String {
+        if let cached = charPinyinCache[c] { return cached }
+        let key = Lexicon.latinKey(String(c))
+        charPinyinCache[c] = key
+        return key
+      }
+      for length in 2...6 {
+        var windows: [(chunk: String, latin: String, sound: String, syllables: [String])] = []
+        var seen = Set<String>()
+        for run in hanRuns where run.count >= length {
+          for start in 0...(run.count - length) {
+            let slice = run[start..<(start + length)]
+            let chunk = String(slice)
+            guard seen.insert(chunk).inserted else { continue }
+            let syllables = slice.map(charPinyin)
+            let latin = syllables.joined()
+            guard !latin.isEmpty else { continue }
+            windows.append((chunk, latin, Lexicon.phoneticFromLatin(latin), syllables))
+          }
+        }
+        if !windows.isEmpty { hanWindowsByLength[length] = windows }
+      }
+    }
+
+    var matched: [ProfileTermMatch] = []
+    var seen = excluding
+    func emit(_ word: String, heard: String? = nil) {
+      let key = word.lowercased()
+      guard seen.insert(key).inserted else { return }
+      matched.append(ProfileTermMatch(word: word, heard: heard))
+    }
+
+    func isHanScalar(_ scalar: UnicodeScalar) -> Bool {
+      (0x3400...0x9FFF).contains(scalar.value) || (0xF900...0xFAFF).contains(scalar.value)
+    }
+    func hasHan(_ s: String) -> Bool {
+      s.unicodeScalars.contains(where: isHanScalar)
+    }
+    func isPureHan(_ s: String) -> Bool {
+      !s.isEmpty && s.unicodeScalars.allSatisfy(isHanScalar)
+    }
+    func isEligibleSubToken(_ sub: String) -> Bool {
+      let stripped = sub.hasPrefix("@") ? String(sub.dropFirst()) : sub
+      if stripped.count >= 3 { return true }
+      guard stripped.count == 2 else { return false }
+      return stripped.allSatisfy { $0.isASCII && $0.isUppercase }
+        || stripped.contains { $0.isNumber || "+#".contains($0) }
+    }
+    func extractASCIISubTokens(from text: String) -> [String] {
+      BilingualText.matches(#"(?<![A-Za-z0-9_])@?[A-Za-z][A-Za-z0-9_+#]*(?:[.-][A-Za-z0-9_+#]+)*"#, text).compactMap { match in
+        let token = (text as NSString).substring(with: match.range)
+        return isEligibleSubToken(token) ? token : nil
+      }
+    }
+
+    func asciiBoundaryPattern(for term: String, forbidLeadingAt: Bool = false) -> String {
+      let escaped = NSRegularExpression.escapedPattern(for: term)
+      let firstIsWord = term.first.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") } ?? false
+      let lastIsWord = term.last.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") } ?? false
+      let prefix: String
+      if firstIsWord {
+        prefix = forbidLeadingAt ? "(?<![A-Za-z0-9_@])" : "(?<![A-Za-z0-9_])"
+      } else if term.hasPrefix("@") {
+        prefix = "(?<![A-Za-z0-9_])"
+      } else {
+        prefix = ""
+      }
+      let suffix = lastIsWord ? "(?![A-Za-z0-9_])" : ""
+      return prefix + escaped + suffix
+    }
+
+    func asciiWholeMatches(_ term: String, forbidLeadingAt: Bool = false) -> [String] {
+      let pattern = "(?i)" + asciiBoundaryPattern(for: term, forbidLeadingAt: forbidLeadingAt)
+      return BilingualText.matches(pattern, trimmedText).map {
+        (trimmedText as NSString).substring(with: $0.range)
+      }
+    }
+
+    func isHanHomophone(_ heard: String, target: String) -> Bool {
+      guard heard != target else { return false }
+      let chars = Array(target)
+      guard (2...6).contains(chars.count) else { return false }
+      let heardLatin = Lexicon.latinKey(heard)
+      let targetLatin = Lexicon.latinKey(target)
+      guard !heardLatin.isEmpty, !targetLatin.isEmpty else { return false }
+      let maxDist = chars.count >= 3 ? 1 : 0
+      return heardLatin == targetLatin
+        || (maxDist > 0 && abs(heardLatin.count - targetLatin.count) <= maxDist
+          && BilingualText.distance(heardLatin, targetLatin) <= maxDist)
+    }
+
+    func matchMixedAdjacentHan(_ term: String) -> String? {
+      guard trimmedText.count <= Self.maxHanWindowTextLength else { return nil }
+      let nsTerm = term as NSString
+      let nsText = trimmedText as NSString
+      if let parts = BilingualText.matches(#"^(@?[A-Za-z0-9][A-Za-z0-9_+#./-]*)\s*([\p{Han}]{2,6})$"#, term).first {
+        let asciiPart = nsTerm.substring(with: parts.range(at: 1))
+        let hanPart = nsTerm.substring(with: parts.range(at: 2))
+        let hanLen = Array(hanPart).count
+        let pattern = "(?i)" + asciiBoundaryPattern(for: asciiPart) + #"\s*([\p{Han}]{\#(hanLen)})"#
+        for match in BilingualText.matches(pattern, trimmedText) {
+          let hanFound = nsText.substring(with: match.range(at: 1))
+          if isHanHomophone(hanFound, target: hanPart) {
+            return nsText.substring(with: match.range)
+          }
+        }
+      }
+      if let parts = BilingualText.matches(#"^([\p{Han}]{2,6})\s*(@?[A-Za-z0-9][A-Za-z0-9_+#./-]*)$"#, term).first {
+        let hanPart = nsTerm.substring(with: parts.range(at: 1))
+        let asciiPart = nsTerm.substring(with: parts.range(at: 2))
+        let hanLen = Array(hanPart).count
+        let pattern = #"(?i)([\p{Han}]{\#(hanLen)})\s*"# + asciiBoundaryPattern(for: asciiPart)
+        for match in BilingualText.matches(pattern, trimmedText) {
+          let hanFound = nsText.substring(with: match.range(at: 1))
+          if isHanHomophone(hanFound, target: hanPart) {
+            return nsText.substring(with: match.range)
+          }
+        }
+      }
+      return nil
+    }
+
+    func matchMixedWholeCasing(_ term: String) -> Bool {
+      let compactClean = term.filter { !$0.isWhitespace }
+      let segments = term.split(whereSeparator: \.isWhitespace).map { String($0) }
+      guard !segments.isEmpty else { return false }
+      let escapedBody = segments.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: #"\s*"#)
+      let firstIsWord = term.first.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") } ?? false
+      let lastIsWord = term.last.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") } ?? false
+      let prefix = firstIsWord || term.hasPrefix("@") ? "(?<![A-Za-z0-9_])" : ""
+      let suffix = lastIsWord ? "(?![A-Za-z0-9_])" : ""
+      let pattern = "(?i)" + prefix + escapedBody + suffix
+      let nsText = trimmedText as NSString
+      for match in BilingualText.matches(pattern, trimmedText) {
+        let found = nsText.substring(with: match.range)
+        if found.filter({ !$0.isWhitespace }) != compactClean {
+          return true
+        }
+      }
+      return false
+    }
+
+    func matchHanTerm(_ term: String) -> String? {
+      let chars = Array(term)
+      guard (2...6).contains(chars.count), let windows = hanWindowsByLength[chars.count] else { return nil }
+      let targetLatin = Lexicon.latinKey(term)
+      guard !targetLatin.isEmpty else { return nil }
+      let maxDist = chars.count >= 3 ? 1 : 0
+      return windows.first { window in
+        window.chunk != term
+          && (window.latin == targetLatin
+            || (maxDist > 0 && abs(window.latin.count - targetLatin.count) <= maxDist
+              && BilingualText.distance(window.latin, targetLatin) <= maxDist))
+      }?.chunk
+    }
+
+    func matchSpokenAcronym(_ acronym: String) -> String? {
+      let letters = Array(acronym.lowercased())
+      guard (3...5).contains(letters.count),
+        let windows = hanWindowsByLength[letters.count]
+      else { return nil }
+      return windows.first { window in
+        guard window.syllables.count == letters.count else { return false }
+        for (syllable, letter) in zip(window.syllables, letters) {
+          guard let allowed = spokenLetterReadings[letter], allowed.contains(syllable) else {
+            return false
+          }
+        }
+        return true
+      }?.chunk
+    }
+
+    func matchASCIIToken(_ token: String) -> (matched: Bool, heard: String?) {
+      let stripped = token.hasPrefix("@") ? String(token.dropFirst()) : token
+      let lower = stripped.lowercased()
+      guard lower.count >= 2 else { return (false, nil) }
+
+      let exactMatches = asciiWholeMatches(token)
+      if exactMatches.contains(where: { $0 != token }) {
+        return (true, nil)
+      }
+      let hasVerbatimToken = !exactMatches.isEmpty
+
+      if stripped != token, let bare = asciiWholeMatches(stripped, forbidLeadingAt: true).first {
+        return (true, bare)
+      }
+
+      let targetSound = Lexicon.phonetic(lower)
+      let minFuzzyLength = hasVerbatimToken ? 6 : 4
+      if let word = asciiWords.first(where: { word in
+        if !token.hasPrefix("@"), word.raw.hasPrefix("@") { return false }
+        if word.raw == token { return false }
+        return word.lower == lower
+          || (lower.count >= minFuzzyLength && word.sound == targetSound
+            && BilingualText.distance(word.lower, lower) <= 2)
+      }) {
+        return (true, word.lower == lower ? nil : word.raw)
+      }
+      if hasVerbatimToken { return (false, nil) }
+
+      // Match spoken Chinese transliterations of English technical terms (e.g. "爱皮爱" -> "API", "西皮优" -> "CPU", "破的" -> "Pod").
+      let isAcronym = stripped.allSatisfy { $0.isUppercase && $0.isASCII } && (3...5).contains(stripped.count)
+      if isAcronym {
+        if let heard = matchSpokenAcronym(stripped) { return (true, heard) }
+        return (false, nil)
+      }
+      guard lower.count >= 3, targetSound.count >= 2 else { return (false, nil) }
+      let maxDist = lower.count <= 3 ? 1 : 2
+      let candidateLengths = Array(2...min(5, lower.count + 1))
+      for length in candidateLengths {
+        guard let windows = hanWindowsByLength[length] else { continue }
+        for window in windows where window.sound == targetSound {
+          if BilingualText.distance(window.latin, lower) <= maxDist {
+            return (true, window.chunk)
+          }
+        }
+      }
+      return (false, nil)
+    }
+
+    for term in terms {
+      let clean = term.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !clean.isEmpty else { continue }
+      if isPureHan(clean) {
+        // Skip Han terms already spelled verbatim in the transcript; surface only homophone candidates.
+        if !trimmedText.contains(clean), let heard = matchHanTerm(clean) {
+          emit(clean, heard: heard)
+        }
+      } else if hasHan(clean) {
+        // Mixed Han + ASCII terms (e.g. "gRPC 接口", "PCI 支架", "Go 语言", "冠脉 CT"):
+        // 1. Catch adjacent Han homophones anchored by the term's ASCII part.
+        if let heard = matchMixedAdjacentHan(clean) {
+          emit(clean, heard: heard)
+          continue
+        }
+        // 2. Check eligible English technical sub-tokens.
+        var matchedSub = false
+        for sub in extractASCIISubTokens(from: clean) {
+          let subMatch = matchASCIIToken(sub)
+          if subMatch.matched {
+            emit(sub, heard: subMatch.heard)
+            matchedSub = true
+          }
+        }
+        // 3. Fallback for mixed terms with short/digit-led/slash ASCII parts (e.g. "Go 语言", "3D 建模", "A/B 测试").
+        if !matchedSub, matchMixedWholeCasing(clean) {
+          emit(clean)
+        }
+      } else {
+        let m = matchASCIIToken(clean)
+        if m.matched {
+          emit(clean, heard: m.heard)
+          continue
+        }
+        // Also check individual technical sub-tokens in compound terms like "REST API" or "async/await".
+        let parts = clean.split { $0.isWhitespace || $0 == "/" }
+        if parts.count > 1 {
+          for part in parts {
+            let sub = String(part)
+            guard isEligibleSubToken(sub) else { continue }
+            let subMatch = matchASCIIToken(sub)
+            if subMatch.matched { emit(sub, heard: subMatch.heard) }
+          }
+        }
+      }
+    }
+    return matched
   }
 }
 final class Lexicon: ObservableObject {
@@ -256,8 +636,18 @@ final class Lexicon: ObservableObject {
     }
     stylesByApp = map
   }
-  func snapshot(app: String) -> Vocabulary {
-    Vocabulary(terms: terms, styles: stylesByApp[app] ?? [])
+  func snapshot(
+    app: String,
+    profileTerms: [String] = [],
+    profileMemory: String = "",
+    profileDomains: String = ""
+  ) -> Vocabulary {
+    Vocabulary(
+      terms: terms,
+      styles: stylesByApp[app] ?? [],
+      profileTerms: profileTerms,
+      profileMemory: profileMemory,
+      profileDomains: profileDomains)
   }
   func add(_ words: [String]) {
     do {
@@ -329,16 +719,17 @@ final class Lexicon: ObservableObject {
     }
     return (String(x[left..<x.count - tail]), String(y[left..<y.count - tail]))
   }
-  // A lexical confusion is evidence only when its sound or spelling is close.
-  // This keeps content edits (e.g. 明天 → 后天) out of the personal dictionary.
-  private static func phonetic(_ value: String) -> String {
+  static func latinKey(_ value: String) -> String {
     let latin =
       value.applyingTransform(.toLatin, reverse: false)?.folding(
         options: [.caseInsensitive, .diacriticInsensitive],
         locale: Locale(identifier: "en_US_POSIX")
       ).lowercased() ?? value.lowercased()
-    let letters = latin.filter { $0.isASCII && $0.isLetter }
-    guard let first = letters.first else { return latin }
+    return String(latin.filter { $0.isASCII && $0.isLetter })
+  }
+
+  static func phoneticFromLatin(_ letters: String) -> String {
+    guard let first = letters.first else { return "" }
     func group(_ c: Character) -> Character? {
       for (i, set) in ["bfpv", "cgjkqsxz", "dt", "l", "mn", "r"].enumerated() where set.contains(c)
       { return Character(String(i + 1)) }
@@ -352,6 +743,14 @@ final class Lexicon: ObservableObject {
       prev = value
     }
     return key
+  }
+
+  // A lexical confusion is evidence only when its sound or spelling is close.
+  // This keeps content edits (e.g. 明天 → 后天) out of the personal dictionary.
+  static func phonetic(_ value: String) -> String {
+    let letters = latinKey(value)
+    guard !letters.isEmpty else { return value.lowercased() }
+    return phoneticFromLatin(letters)
   }
   func observe(original: String, corrected: String, app: String) {
     guard original != corrected, !corrected.isEmpty, max(original.count, corrected.count) < 12000

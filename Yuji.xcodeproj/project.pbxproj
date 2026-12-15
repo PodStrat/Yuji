@@ -52,6 +52,7 @@
 		A9E4AD5C6690E950A130879C /* ScriptPackageManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51189F750C55A0BE401715A /* ScriptPackageManager.swift */; };
 		A9EF09C08F5CB3F4587FE351 /* OfficeDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = B69B07F32749641A09B10068 /* OfficeDocument.swift */; };
 		AC662A0DBF8DD7D58EFBE44D /* Personalization.swift in Sources */ = {isa = PBXBuildFile; fileRef = FED27649669A1E5E9412B3B1 /* Personalization.swift */; };
+		AEFD21D59698671D0A8706FF /* LanguageMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = E773648F9206902F05C14DD0 /* LanguageMemory.swift */; };
 		AFAA4E8EF17D9F771A4F3C39 /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = E76CCFDA19AEC8951D554B96 /* Session.swift */; };
 		AFFB198F94D54C0BB5AC8BE3 /* ModelLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A620D0631D3D4FB522222B0 /* ModelLibrary.swift */; };
 		B3DDBBBECA03EAC952F2D5C8 /* LocalTokenizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0683F30B251737A97A5983C /* LocalTokenizer.swift */; };
@@ -119,6 +120,7 @@
 		E161017BB61F6D793B5A2E97 /* LongRewrite.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LongRewrite.swift; sourceTree = "<group>"; };
 		E6E404837A361CECB80FA7B9 /* BottomPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BottomPanel.swift; sourceTree = "<group>"; };
 		E76CCFDA19AEC8951D554B96 /* Session.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Session.swift; sourceTree = "<group>"; };
+		E773648F9206902F05C14DD0 /* LanguageMemory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanguageMemory.swift; sourceTree = "<group>"; };
 		EDCB98460DFD412EA6A6BA36 /* FileTaskPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileTaskPanel.swift; sourceTree = "<group>"; };
 		F2E2974DBA845784A7E3A9E8 /* ClipboardStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardStore.swift; sourceTree = "<group>"; };
 		F51189F750C55A0BE401715A /* ScriptPackageManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScriptPackageManager.swift; sourceTree = "<group>"; };
@@ -190,6 +192,7 @@
 				B81AEDA7FE452B86F4D2D362 /* ImageResultAudit.swift */,
 				00FDD5B5E05A590349E9E936 /* Interface.swift */,
 				024EA02D0C8212E19258A91B /* Language.swift */,
+				E773648F9206902F05C14DD0 /* LanguageMemory.swift */,
 				D0683F30B251737A97A5983C /* LocalTokenizer.swift */,
 				E161017BB61F6D793B5A2E97 /* LongRewrite.swift */,
 				C25746B5584146C3EE799257 /* main.swift */,
@@ -354,6 +357,7 @@
 				80BF0FA6D802824E9BE7A9B8 /* ImageResultAudit.swift in Sources */,
 				23B83F681F0353E5E802D846 /* Interface.swift in Sources */,
 				8989333002C001EBC045B7C5 /* Language.swift in Sources */,
+				AEFD21D59698671D0A8706FF /* LanguageMemory.swift in Sources */,
 				B3DDBBBECA03EAC952F2D5C8 /* LocalTokenizer.swift in Sources */,
 				2223ED10FD2ADF57BE921FA5 /* LongRewrite.swift in Sources */,
 				2D80BF2E105E4F3A781F04A1 /* MLXRuntime.swift in Sources */,

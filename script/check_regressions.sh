@@ -25,6 +25,7 @@ check task-file Sources/TaskFile.swift Verification/TaskFileChecks.swift
 check model-download Sources/{ModelDownload,NetworkRecovery}.swift Verification/ModelDownloadChecks.swift
 check legacy-update-models Sources/ModelInventory.swift Verification/{LegacyUpdater,UpdateChecks}.swift
 check target-delivery Sources/{Target,Personalization,Shortcut,Language}.swift Verification/TargetDeliveryChecks.swift
+check language-memory Sources/{Shortcut,ClipboardPlatform,ClipboardStore,LanguageMemory,Personalization,Language,WriterPrompts,DictationDraft}.swift Verification/LanguageMemoryChecks.swift
 python3 -B benchmark/Fidelity/run.py verify
 python3 -B script/check_writer_upgrade.py --self-test
 ./script/check_clipboard.sh

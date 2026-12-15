@@ -120,6 +120,19 @@ if arguments.first == "--check-learning", arguments.count == 2 {
     exit(1)
   }
 }
+if arguments.first == "--check-language-memory", [1, 2].contains(arguments.count) {
+  Task { @MainActor in
+    do {
+      let modelDirectory = arguments.count == 2 ? URL(fileURLWithPath: arguments[1], isDirectory: true) : nil
+      try await LanguageMemoryModelCheck.run(modelDirectory: modelDirectory)
+      exit(0)
+    } catch {
+      fputs(error.localizedDescription + "\n", stderr)
+      exit(1)
+    }
+  }
+  dispatchMain()
+}
 if arguments.first == "--check-pipeline", arguments.count == 1 {
   Task {
     do {

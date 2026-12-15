@@ -218,7 +218,7 @@ private struct SettingsView: View {
     case .shortcuts:
       ShortcutSettings(keys: owner.keys, owner: owner)
     case .dictionary:
-      DictionaryView(store: owner.lexicon)
+      DictionaryView(store: owner.lexicon, languageMemory: owner.languageMemory)
     case .clipboard:
       ClipboardSettingsView(manager: owner.clipboard)
     case .history:
@@ -542,6 +542,7 @@ private struct CorrectionView: View {
 
 struct DictionaryView: View {
   @ObservedObject var store: Lexicon
+  @ObservedObject var languageMemory: LanguageMemoryManager
   @State private var filter = ""
   @State private var word = ""
   @State private var edit = ""
@@ -556,6 +557,7 @@ struct DictionaryView: View {
     SettingsPage(.dictionary) {
       SettingsSearchField(prompt: "搜索词典", query: $filter)
     } content: {
+      LanguageMemorySection(manager: languageMemory)
       HStack(spacing: SettingsStyle.controlGap) {
         TextField("添加人名、产品名或缩写", text: $word).onSubmit(add)
         Button("添加", action: add).disabled(word.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -593,7 +595,10 @@ struct DictionaryView: View {
       if let msg = store.storageError { Text(msg).foregroundStyle(.red) }
       HStack(spacing: SettingsStyle.controlGap) {
         Button("导入 CSV…", action: loadFile)
-        Menu("学习记录") { Button("清除写作风格偏好") { store.forgetStyle() } }.fixedSize()
+        Menu("学习记录") {
+          Button("清除写作风格偏好") { store.forgetStyle() }
+          Button("清除本地语言记忆") { languageMemory.clearMemory() }
+        }.fixedSize()
         Spacer()
         Text("\(store.terms.count) 个词").settingsNote()
       }
@@ -647,5 +652,64 @@ struct DictionaryView: View {
       words.removeFirst()
     }
     return words
+  }
+}
+
+private struct LanguageMemorySection: View {
+  @ObservedObject var manager: LanguageMemoryManager
+
+  var body: some View {
+    SettingsGroup {
+      HStack(spacing: SettingsStyle.controlGap) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("本地语言记忆").font(SettingsStyle.label)
+          Text("闲时归纳剪贴板习惯，辅助语音识别、整理与改写，仅保存在本机。").settingsNote()
+        }
+        Spacer()
+        Toggle("闲时自动更新本地语言记忆", isOn: $manager.isEnabled)
+          .labelsHidden()
+          .toggleStyle(.switch)
+          .controlSize(.small)
+      }
+      .settingsRow()
+
+      Divider()
+
+      VStack(alignment: .leading, spacing: 6) {
+        if manager.isSummarizing {
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("正在整理剪贴板语言偏好…").settingsNote()
+          }
+        } else if let profile = manager.profile, !profile.isEmpty {
+          Text(profile.promptMemory)
+            .font(SettingsStyle.note)
+            .foregroundStyle(manager.isEnabled ? .primary : .secondary)
+            .lineLimit(3)
+            .textSelection(.enabled)
+        } else {
+          Text("尚未形成语言记忆，将在闲时自动分析剪贴板与语音成稿。").settingsNote()
+        }
+
+        HStack(spacing: SettingsStyle.controlGap) {
+          if let error = manager.lastError {
+            Text(error).font(SettingsStyle.note).foregroundStyle(.red).lineLimit(2)
+          } else if let note = manager.statusNote {
+            Text(note).settingsNote().lineLimit(1)
+          } else if let profile = manager.profile, !profile.isEmpty {
+            Text("已归纳 \(profile.analyzedCount) 条 · \(profile.updatedAt.formatted(date: .abbreviated, time: .shortened))")
+              .settingsNote()
+          }
+          Spacer()
+          Button("立即整理") { manager.refreshNow() }
+            .controlSize(.small)
+            .disabled(!manager.isEnabled || manager.isSummarizing)
+          Button("清空", role: .destructive) { manager.clearMemory() }
+            .controlSize(.small)
+            .disabled(manager.profile == nil && manager.lastError == nil)
+        }
+      }
+      .padding(.vertical, SettingsStyle.controlGap)
+    }
   }
 }

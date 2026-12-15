@@ -16,6 +16,8 @@ private enum CapturePurpose {
   let id = UUID(), stream = AudioStream(), app: String
   let purpose: CapturePurpose
   let origin: NSRunningApplication?
+  let languageMemory: String
+  let profileASRTerms: [String]
   var recognitionContextTask: Task<String, Never>?
   lazy var recognitionTerms: Task<[String], Never> = {
     switch purpose {
@@ -25,7 +27,10 @@ private enum CapturePurpose {
         let context = await contextTask?.value ?? ""
         return vocab.recognitionTerms(app: app, context: context)
       }
-    case .rewrite, .compose, .files, .practice:
+    case .rewrite, .compose:
+      let terms = profileASRTerms
+      return Task { terms }
+    case .files, .practice:
       return Task { [] }
     }
   }()
@@ -37,10 +42,17 @@ private enum CapturePurpose {
     for segment in segments { segment.cancel() }
   }
 
-  init(_ purpose: CapturePurpose, origin: NSRunningApplication?) {
+  init(
+    _ purpose: CapturePurpose,
+    origin: NSRunningApplication?,
+    languageMemory: String = "",
+    profileASRTerms: [String] = []
+  ) {
     self.purpose = purpose
     self.origin = origin
     self.app = origin?.bundleIdentifier ?? ""
+    self.languageMemory = languageMemory
+    self.profileASRTerms = profileASRTerms
   }
 }
 
@@ -52,6 +64,7 @@ enum VoicePracticeState: Equatable {
   let speech = SpeechEngine(), writer = Writer(), keys = Hotkeys(), mic = Microphone()
   private(set) lazy var lexicon = Lexicon()
   private(set) lazy var clipboard = ClipboardManager()
+  private(set) lazy var languageMemory = makeLanguageMemory()
   lazy var clipboardPanel = ClipboardPanelController(manager: clipboard)
   lazy var overlay = VoiceOverlay()
   private lazy var filePanel: FileTaskPanel = {
@@ -63,7 +76,10 @@ enum VoicePracticeState: Equatable {
   let modelSettings = ModelSettings()
   lazy var updates = AppUpdates(owner: self)
   private var status: NSStatusItem!, meter: Timer?, speechSleepJob: Timer?, writerSleepJob: Timer?, permissionTimer: Timer?
+  private var sleepObserver: NSObjectProtocol?
   private var warmTask: Task<Void, Never>?
+  private var writerReleaseTask: Task<Void, Never>?
+  private var speechReleaseTask: Task<Void, Never>?
   private var active: Capture?, working: UUID?
   private var finishingCapture: Capture?
   private var selectionTask: Task<Void, Never>?
@@ -160,10 +176,72 @@ enum VoicePracticeState: Equatable {
       MainActor.assumeIsolated { self?.checkPermissions() }
     }
     ModelStorageCache.shared.ensureLoaded(force: true)
+    languageMemory.startHeartbeat()
+    sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.languageMemory.preempt() }
+    }
     Task {
       await Task.yield()
       if !busy { warm() }
     }
+  }
+
+  static func summarizeLanguageMemory(
+    using writer: Writer,
+    payload: String,
+    instructions: String,
+    shouldEagerWarmWriter: @escaping @MainActor @Sendable () -> Bool,
+    isIdle: @escaping @MainActor @Sendable () -> Bool
+  ) async throws -> String {
+    let wasLoaded = await writer.isLoaded
+    let releaseIfStillIdle: @MainActor () async -> Void = {
+      guard !wasLoaded, !shouldEagerWarmWriter(), isIdle(), !Task.isCancelled else { return }
+      await writer.releaseModels { @MainActor in
+        !shouldEagerWarmWriter() && isIdle()
+      }
+    }
+    do {
+      let result = try await writer.summarizeLanguageMemory(payload, instructions: instructions)
+      await releaseIfStillIdle()
+      return result
+    } catch {
+      await releaseIfStillIdle()
+      throw error
+    }
+  }
+
+  private func makeLanguageMemory() -> LanguageMemoryManager {
+    LanguageMemoryManager(
+      entriesProvider: { [weak self] in self?.clipboard.store.entries ?? [] },
+      canRunAutomatically: { [weak self] in
+        guard let self else { return false }
+        return !self.busy && self.warmTask == nil && !self.updates.relaunching
+          && !self.settingsPreview && ModelStorageCache.shared.ready
+      },
+      canRunManually: { [weak self] in
+        guard let self else { return false }
+        return !self.busy && !self.updates.relaunching && !self.settingsPreview && ModelStorageCache.shared.ready
+      },
+      summarize: { [weak self] payload, instructions in
+        guard let self else { throw CancellationError() }
+        return try await Self.summarizeLanguageMemory(
+          using: self.writer,
+          payload: payload,
+          instructions: instructions,
+          shouldEagerWarmWriter: { [weak self] in self?.shouldEagerWarmWriter ?? true },
+          isIdle: { [weak self] in
+            guard let self else { return false }
+            return !self.busy && self.warmTask == nil
+          }
+        )
+      },
+      onRunFinished: { [weak self] in
+        guard let self, !self.busy else { return }
+        self.scheduleWriterIdle()
+      }
+    )
   }
   @discardableResult
   private func installStatusMenu() -> Bool {
@@ -218,6 +296,14 @@ enum VoicePracticeState: Equatable {
     let previewDefaults = UserDefaults(suiteName: suite) ?? .standard
     clipboard = ClipboardManager(databaseURL: directory.appendingPathComponent("Clipboard.sqlite"),
       board: .withUniqueName(), defaults: previewDefaults)
+    languageMemory = LanguageMemoryManager(
+      storageURL: directory.appendingPathComponent("LanguageMemory.json"),
+      defaults: previewDefaults,
+      entriesProvider: { [weak self] in self?.clipboard.store.entries ?? [] },
+      canRunAutomatically: { false },
+      canRunManually: { false },
+      summarize: { _, _ in throw CancellationError() }
+    )
     installStatusMenu()
     let menuBar = NSMenu()
     let appMenu = NSMenu()
@@ -276,8 +362,14 @@ enum VoicePracticeState: Equatable {
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     edits.finish()
+    languageMemory.stop()
+    if let sleepObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+      self.sleepObserver = nil
+    }
     clipboard.stopMonitoring()
     clipboardPanel.close(restoreFocus: false)
+    cancelIdleReleaseJobs()
     selectionTask?.cancel()
     renderTask?.cancel()
     cancelCapture()
@@ -329,10 +421,14 @@ enum VoicePracticeState: Equatable {
       URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
   }
   func prepareForModelRemoval(role: ModelRole? = nil) async {
+    cancelIdleReleaseJobs()
     let pending = warmTask
     warmTask = nil
     pending?.cancel()
     await pending?.value
+    if role == nil || role == .writer {
+      await languageMemory.cancelAndWait()
+    }
     if role == nil || role == .speech {
       await speech.releaseModels()
     }
@@ -351,6 +447,7 @@ enum VoicePracticeState: Equatable {
   }
   private func warm() {
     guard ModelStorageCache.shared.ready else { return }
+    cancelIdleReleaseJobs()
     warmTask?.cancel()
     let warmWriter = shouldEagerWarmWriter
     warmTask = Task {
@@ -364,22 +461,57 @@ enum VoicePracticeState: Equatable {
       }
     }
   }
-  private func scheduleIdle() {
-    updates.resumeIfIdle()
+  private func cancelIdleReleaseJobs() {
     speechSleepJob?.invalidate()
+    speechSleepJob = nil
     writerSleepJob?.invalidate()
+    writerSleepJob = nil
+    speechReleaseTask?.cancel()
+    speechReleaseTask = nil
+    writerReleaseTask?.cancel()
+    writerReleaseTask = nil
+  }
+  private func scheduleWriterIdle() {
+    writerSleepJob?.invalidate()
+    writerReleaseTask?.cancel()
+    writerReleaseTask = nil
     let profile = MemoryProfile.shared
     writerSleepJob = Timer.scheduledTimer(withTimeInterval: profile.writerIdleSeconds, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated {
-        guard let self, !self.busy, self.warmTask == nil else { return }
-        Task { await self.writer.releaseModels() }
+        guard let self, !self.busy, self.warmTask == nil, !self.languageMemory.isSummarizing else { return }
+        let writer = self.writer
+        self.writerReleaseTask?.cancel()
+        self.writerReleaseTask = Task { [weak self] in
+          await writer.releaseModels { @MainActor [weak self] in
+            guard let self else { return false }
+            return !self.busy && self.warmTask == nil && !self.languageMemory.isSummarizing
+          }
+        }
       }
     }
+  }
+  private func scheduleIdle(includeLanguageMemory: Bool = true) {
+    updates.resumeIfIdle()
+    speechSleepJob?.invalidate()
+    speechReleaseTask?.cancel()
+    speechReleaseTask = nil
+    scheduleWriterIdle()
+    let profile = MemoryProfile.shared
     speechSleepJob = Timer.scheduledTimer(withTimeInterval: profile.speechIdleSeconds, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self, !self.busy, self.warmTask == nil else { return }
-        Task { await self.speech.releaseModels() }
+        let speech = self.speech
+        self.speechReleaseTask?.cancel()
+        self.speechReleaseTask = Task { [weak self] in
+          await speech.releaseModels { @MainActor [weak self] in
+            guard let self else { return false }
+            return !self.busy && self.warmTask == nil
+          }
+        }
       }
+    }
+    if includeLanguageMemory {
+      languageMemory.scheduleIdleCheck()
     }
   }
   @objc func showSettings() { ui.settings() }
@@ -404,12 +536,17 @@ enum VoicePracticeState: Equatable {
       return
     }
     guard !busy else { return }
+    languageMemory.preempt()
     let origin = NSWorkspace.shared.frontmostApplication
     guard ModelStorageCache.shared.ready else { ui.settings(.models); return }
     switch action {
     case .voice(let mode) where mode != .rewrite:
       if requireMicrophone() {
-        let vocab = lexicon.snapshot(app: origin?.bundleIdentifier ?? "")
+        let vocab = lexicon.snapshot(
+          app: origin?.bundleIdentifier ?? "",
+          profileTerms: languageMemory.asrTerms,
+          profileMemory: languageMemory.styleMemory,
+          profileDomains: languageMemory.domainMemory)
         startCapture(.voice(mode, vocab), in: origin)
       }
     case .voice:
@@ -481,6 +618,7 @@ enum VoicePracticeState: Equatable {
       return
     }
     guard requireMicrophone() else { return }
+    languageMemory.preempt()
     voicePractice = .recording
     startCapture(.practice, in: nil)
   }
@@ -509,9 +647,18 @@ enum VoicePracticeState: Equatable {
 
   private func startCapture(_ purpose: CapturePurpose, in origin: NSRunningApplication?) {
     edits.finish()
-    speechSleepJob?.invalidate()
-    writerSleepJob?.invalidate()
-    let s = Capture(purpose, origin: origin)
+    languageMemory.preempt()
+    cancelIdleReleaseJobs()
+    let useMemory: Bool
+    switch purpose {
+    case .voice, .rewrite, .compose: useMemory = true
+    case .files, .practice: useMemory = false
+    }
+    let s = Capture(
+      purpose,
+      origin: origin,
+      languageMemory: useMemory ? languageMemory.styleMemory : "",
+      profileASRTerms: useMemory ? languageMemory.asrTerms : [])
     switch purpose {
     case .voice(let mode, _): overlay.show(.listening(mode))
     case .files:
@@ -615,20 +762,25 @@ enum VoicePracticeState: Equatable {
       case .rewrite(let selection):
         let record = self.lexicon.record(raw: sourceText, mode: .rewrite, app: s.app)
         let id = s.id
-        let rewrite = try await self.writer.rewriteResult(selection.text, instruction: sourceText) { [weak self] done, total in
+        let rewrite = try await self.writer.rewriteResult(
+          selection.text, instruction: sourceText, languageMemory: s.languageMemory
+        ) { [weak self] done, total in
           guard let self, self.working == id, !Task.isCancelled else { return }
           self.overlay.show(.rewritingParts(done, total))
         }
         try await self.deliver(rewrite.text, record: record, capture: s, verifiedRewriteOnly: rewrite.requiresVerifiedTarget)
       case .compose:
-        guard let text = try await self.writer.compose(sourceText) else {
+        guard let text = try await self.writer.compose(sourceText, languageMemory: s.languageMemory) else {
           throw VoiceError("请说出写作要求和内容，或先选中文字或文件")
         }
         let record = self.lexicon.record(raw: sourceText, mode: .rewrite, app: s.app)
         try await self.deliver(text, record: record, capture: s)
       case .voice(let mode, let vocab):
         let record = self.lexicon.record(raw: sourceText, mode: mode, app: s.app)
-        let hints = vocab.hints(app: s.app, text: raw.text, includeManual: mode == .dictate)
+        let hints = vocab.hints(
+          app: s.app, text: raw.text,
+          includeManual: mode == .dictate,
+          includeStyleMemory: mode == .dictate)
         let text = try await self.writer.draft(raw, mode: mode, hints: hints)
         try await self.deliver(text, record: record, capture: s)
       }
@@ -637,8 +789,7 @@ enum VoicePracticeState: Equatable {
 
   private func render(_ id: UUID, _ operation: @escaping () async throws -> Void) {
     working = id
-    speechSleepJob?.invalidate()
-    writerSleepJob?.invalidate()
+    cancelIdleReleaseJobs()
     renderTask = Task {
       do { try await operation() }
       catch {
