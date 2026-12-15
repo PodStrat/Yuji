@@ -58,6 +58,7 @@ private func rect(_ e: AXUIElement) -> CGRect? {
 @MainActor private enum ClipboardQueue {
   private static var busy = false
   private static var waiting: [CheckedContinuation<Void, Never>] = []
+  private static var idleWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
 
   static func enter() async {
     if busy { await withCheckedContinuation { waiting.append($0) } }
@@ -65,8 +66,37 @@ private func rect(_ e: AXUIElement) -> CGRect? {
   }
 
   static func leave() {
-    if waiting.isEmpty { busy = false }
-    else { waiting.removeFirst().resume() }
+    if waiting.isEmpty {
+      busy = false
+      let waiters = idleWaiters
+      idleWaiters.removeAll()
+      for waiter in waiters { waiter.continuation.resume() }
+    } else {
+      waiting.removeFirst().resume()
+    }
+  }
+
+  static func waitUntilIdle() async throws {
+    try Task.checkCancellation()
+    guard busy else { return }
+    let id = UUID()
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        if Task.isCancelled {
+          continuation.resume(throwing: CancellationError())
+        } else if !busy {
+          continuation.resume()
+        } else {
+          idleWaiters.append((id: id, continuation: continuation))
+        }
+      }
+    } onCancel: {
+      Task { @MainActor in
+        guard let index = idleWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = idleWaiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
+      }
+    }
   }
 }
 
@@ -262,8 +292,13 @@ enum DraftDelivery {
   case clipboardBackupUnavailable
   case rewriteRetained
 
+  @MainActor static func waitForClipboardIdle() async throws {
+    try await ClipboardQueue.waitUntilIdle()
+  }
+
   @MainActor static func deliver(
-    _ text: String, clipboard: NSPasteboard = .general
+    _ text: String, clipboard: NSPasteboard = .general,
+    onDispatched: (@MainActor () -> Void)? = nil
   ) async throws -> Self {
     try Task.checkCancellation()
     let target = EditTarget.capture()
@@ -272,45 +307,53 @@ enum DraftDelivery {
     // A preceding queued draft may have advanced the caret in this editor.
     let live = EditTarget.capture()
     let current = live.flatMap { target?.sameDestination($0) == true ? $0 : nil }
-    return try await deliverWhileHoldingClipboard(text, to: current, clipboard: clipboard)
+    return try await deliverWhileHoldingClipboard(
+      text, to: current, clipboard: clipboard, onDispatched: onDispatched)
   }
 
   @MainActor static func deliver(
-    _ text: String, to target: EditTarget?, clipboard: NSPasteboard = .general
-  ) async throws -> Self {
-    await ClipboardQueue.enter()
-    defer { ClipboardQueue.leave() }
-    return try await deliverWhileHoldingClipboard(text, to: target, clipboard: clipboard)
-  }
-
-  @MainActor static func deliver(
-    _ text: String, replacing selection: RewriteSelection, verifiedTargetOnly: Bool = false, clipboard: NSPasteboard = .general
+    _ text: String, to target: EditTarget?, clipboard: NSPasteboard = .general,
+    onDispatched: (@MainActor () -> Void)? = nil
   ) async throws -> Self {
     await ClipboardQueue.enter()
     defer { ClipboardQueue.leave() }
     return try await deliverWhileHoldingClipboard(
-      text, to: selection.target, replacing: selection, clipboard: clipboard, verifiedTargetOnly: verifiedTargetOnly)
+      text, to: target, clipboard: clipboard, onDispatched: onDispatched)
+  }
+
+  @MainActor static func deliver(
+    _ text: String, replacing selection: RewriteSelection, verifiedTargetOnly: Bool = false,
+    clipboard: NSPasteboard = .general, onVerified: (@MainActor () -> Void)? = nil
+  ) async throws -> Self {
+    await ClipboardQueue.enter()
+    defer { ClipboardQueue.leave() }
+    return try await deliverWhileHoldingClipboard(
+      text, to: selection.target, replacing: selection, clipboard: clipboard,
+      verifiedTargetOnly: verifiedTargetOnly, onVerified: onVerified)
   }
 
   @MainActor static func deliverComposition(
-    _ text: String, to caret: EditTarget?, clipboardVersion: Int
+    _ text: String, to caret: EditTarget?, clipboardVersion: Int,
+    onVerified: (@MainActor () -> Void)? = nil
   ) async throws -> Self {
     await ClipboardQueue.enter()
     defer { ClipboardQueue.leave() }
     return try await deliverWhileHoldingClipboard(
-      text, to: caret, clipboard: .general, compositionVersion: clipboardVersion)
+      text, to: caret, clipboard: .general, compositionVersion: clipboardVersion,
+      onVerified: onVerified)
   }
 
   @MainActor private static func deliverWhileHoldingClipboard(
     _ text: String, to target: EditTarget?, replacing selection: RewriteSelection? = nil,
-    clipboard: NSPasteboard, compositionVersion: Int? = nil, verifiedTargetOnly: Bool = false
+    clipboard: NSPasteboard, compositionVersion: Int? = nil, verifiedTargetOnly: Bool = false,
+    onDispatched: (@MainActor () -> Void)? = nil, onVerified: (@MainActor () -> Void)? = nil
   ) async throws -> Self {
     try Task.checkCancellation()
     if let selection, text == selection.text { return .unchanged }
     if verifiedTargetOnly, target?.selectionIsCurrent() != true { return .rewriteRetained }
     if let target {
       switch await target.paste(text, replacing: selection, compositionVersion: compositionVersion,
-        verifiedTargetOnly: verifiedTargetOnly) {
+        verifiedTargetOnly: verifiedTargetOnly, onDispatched: onDispatched, onVerified: onVerified) {
       case .verified: return .inserted(target)
       case .verifiedCaret: return .inserted(target.withoutEditTracking())
       case .posted: return verifiedTargetOnly ? .rewriteRetained :
@@ -364,7 +407,9 @@ struct EditTarget {
     if let focus, attr(focus, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole {
       return nil
     }
-    let target = focus.flatMap { capture($0, in: app, root: root) }
+    let target = focus.flatMap {
+      capture($0, pid: app.processIdentifier, appID: app.bundleIdentifier ?? "", root: root)
+    }
     let selectable = target?.element ?? focus
     let editable = target?.isEditable == true
     let rangeText = target?.textInRange
@@ -417,24 +462,46 @@ struct EditTarget {
     guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(), let app = application,
       app.processIdentifier != ProcessInfo.processInfo.processIdentifier
     else { return nil }
-    let root = AXUIElementCreateApplication(app.processIdentifier)
+    return capture(pid: app.processIdentifier, appID: app.bundleIdentifier ?? "")
+  }
+
+  private static func capture(pid: pid_t, appID: String) -> EditTarget? {
+    let root = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root, 0.15)
     var focus: CFTypeRef?
     let status = AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &focus)
     if status == .success, let focus, CFGetTypeID(focus) == AXUIElementGetTypeID() {
-      return capture(focus as! AXUIElement, in: app, root: root)
+      return capture(focus as! AXUIElement, pid: pid, appID: appID, root: root)
     }
     guard status == .noValue || status == .attributeUnsupported,
       let window = elementAttr(root, kAXFocusedWindowAttribute) else { return nil }
-    return EditTarget(pid: app.processIdentifier, appID: app.bundleIdentifier ?? "", element: nil,
+    return EditTarget(pid: pid, appID: appID, element: nil,
       range: nil, initial: nil, window: window, frame: nil, chromiumNode: nil,
       isCodexComposer: false, tracksEdits: false)
   }
 
+  @concurrent private static func captureOffMain(pid: pid_t, appID: String) async -> EditTarget? {
+    autoreleasepool { capture(pid: pid, appID: appID) }
+  }
+
+  @concurrent private static func stringForRangeOffMain(
+    _ element: AXUIElement, location: Int, length: Int
+  ) async -> String? {
+    autoreleasepool {
+      var inserted = CFRange(location: location, length: length)
+      var value: CFTypeRef?
+      guard let parameter = AXValueCreate(.cfRange, &inserted),
+        AXUIElementCopyParameterizedAttributeValue(
+          element, kAXStringForRangeParameterizedAttribute as CFString,
+          parameter, &value) == .success
+      else { return nil }
+      return value as? String
+    }
+  }
+
   private static func capture(
-    _ focus: AXUIElement, in app: NSRunningApplication, root: AXUIElement
+    _ focus: AXUIElement, pid: pid_t, appID: String, root: AXUIElement
   ) -> Self? {
-    let appID = app.bundleIdentifier ?? ""
     var e = focus
     if appID == "com.openai.codex", let editor = elementAttr(focus, "AXEditableAncestor"),
       (attr(editor, "AXDOMClassList") as? [String])?.contains("ProseMirror") == true
@@ -470,7 +537,7 @@ struct EditTarget {
       value = ""
     }
     return EditTarget(
-      pid: app.processIdentifier, appID: appID, element: e, range: caret, initial: value,
+      pid: pid, appID: appID, element: e, range: caret, initial: value,
       window: elementAttr(e, kAXWindowAttribute) ?? elementAttr(root, kAXFocusedWindowAttribute),
       frame: rect(e),
       chromiumNode: Self.chromiumNodeID(chromiumNode),
@@ -627,27 +694,34 @@ struct EditTarget {
 
   @MainActor fileprivate func paste(
     _ text: String, replacing selection: RewriteSelection?, compositionVersion: Int? = nil,
-    verifiedTargetOnly: Bool = false
+    verifiedTargetOnly: Bool = false, onDispatched: (@MainActor () -> Void)? = nil,
+    onVerified: (@MainActor () -> Void)? = nil
   ) async -> PasteResult {
     if let compositionVersion {
       guard isEditable, range?.length == 0 else { return .notPosted }
       // Long Codex pastes are converted to attachments instead of inline text.
       if isCodexComposer && text.utf16.count > 2000 { return .notPosted }
       return await insertOnce(text, clipboardVersion: compositionVersion,
-        confirmedFailureOnly: true)
+        confirmedFailureOnly: true, onDispatched: nil, onVerified: onVerified,
+        caretConfirmDelay: 0.03)
     }
     if let selection {
       guard isEditable, textInRange == selection.text else { return .notPosted }
       if isCodexComposer && text.utf16.count > 2000 { return .notPosted }
     }
     if isCodexComposer, text.utf16.count > 2000 {
-      return await insertCodexParagraphs(text)
+      return await insertCodexParagraphs(text, onFinalDispatched: onDispatched)
     }
     return await insertOnce(text, clipboardVersion: selection?.clipboardVersion,
-      retainUnverifiedRewrite: !verifiedTargetOnly)
+      retainUnverifiedRewrite: !verifiedTargetOnly,
+      onDispatched: selection == nil ? onDispatched : nil,
+      onVerified: selection == nil ? nil : onVerified,
+      caretConfirmDelay: selection == nil ? 0.1 : 0.03)
   }
 
-  @MainActor private func insertCodexParagraphs(_ text: String) async -> PasteResult {
+  @MainActor private func insertCodexParagraphs(
+    _ text: String, onFinalDispatched: (@MainActor () -> Void)? = nil
+  ) async -> PasteResult {
     // Codex converts a large individual paste into an attachment. Smaller
     // pastes insert inline. Confirm each paste and its caret before continuing.
     var target = self
@@ -673,7 +747,9 @@ struct EditTarget {
       let part = String(text[start..<end])
       guard let range = target.range else { return start == text.startIndex ? .notPosted : .partiallyPosted }
       let nextCaret = end < text.endIndex ? NSRange(location: range.location + length, length: 0) : nil
-      let result = await target.insertOnce(part, nextCaret: nextCaret)
+      let result = await target.insertOnce(
+        part, nextCaret: nextCaret,
+        onDispatched: end == text.endIndex ? onFinalDispatched : nil)
       switch result {
       case .verified(let written): target = written
       case .verifiedCaret(let written):
@@ -692,7 +768,10 @@ struct EditTarget {
 
   @MainActor private func insertOnce(
     _ text: String, nextCaret: NSRange? = nil, clipboardVersion: Int? = nil,
-    confirmedFailureOnly: Bool = false, retainUnverifiedRewrite: Bool = true
+    confirmedFailureOnly: Bool = false, retainUnverifiedRewrite: Bool = true,
+    onDispatched: (@MainActor () -> Void)? = nil,
+    onVerified: (@MainActor () -> Void)? = nil,
+    caretConfirmDelay: TimeInterval = 0.1
   ) async -> PasteResult {
     guard !Task.isCancelled, let live = Self.capture(), sameDestination(live),
       live.range == range, (range == nil || live.initial == initial) else { return .notPosted }
@@ -719,6 +798,8 @@ struct EditTarget {
       return .copied
     }
 
+    onDispatched?()
+
     // Cancellation after dispatch cannot shorten the time the receiver has to consume the draft.
     let result = await Task { @MainActor in
       if range == nil && initial == nil {
@@ -727,8 +808,15 @@ struct EditTarget {
       }
       return await verifyPaste(
         text, expected: expected, nextCaret: nextCaret, reportRejection: confirmedFailureOnly,
-        allowInBoundsCaretVerification: clipboardVersion == nil || confirmedFailureOnly)
+        allowInBoundsCaretVerification: clipboardVersion == nil || confirmedFailureOnly,
+        caretConfirmDelay: caretConfirmDelay)
     }.value
+    if !Task.isCancelled {
+      switch result {
+      case .verified, .verifiedCaret: onVerified?()
+      default: break
+      }
+    }
     // Keep the existing draft only when the composition paste is known to have failed.
     // Unreadable editors are not evidence of failure, and must never trigger a second paste.
     if confirmedFailureOnly, case .rejected = result {
@@ -748,15 +836,24 @@ struct EditTarget {
 
   @MainActor private func verifyPaste(
     _ text: String, expected: String?, nextCaret: NSRange?, reportRejection: Bool,
-    allowInBoundsCaretVerification: Bool
+    allowInBoundsCaretVerification: Bool, caretConfirmDelay: TimeInterval
   ) async -> PasteResult {
     // Codex can replace its empty AXGroup with an AXTextArea on first input.
     // Read the live editor instead of verifying through the old proxy.
     let until = ProcessInfo.processInfo.systemUptime + 1.0
     var stayedUnchanged = true
     var caretVerifiedAt: TimeInterval?
+    let selfPid = ProcessInfo.processInfo.processIdentifier
+    @MainActor func probeLiveEditor() async -> Self? {
+      guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+        let app = NSWorkspace.shared.frontmostApplication,
+        app.processIdentifier != selfPid
+      else { return nil }
+      return await Self.captureOffMain(pid: app.processIdentifier, appID: app.bundleIdentifier ?? "")
+    }
+    try? await Task.sleep(for: .milliseconds(16))
     repeat {
-      let currentEditor = Self.capture()
+      let currentEditor = await probeLiveEditor()
       if let current = currentEditor, nextCaret == nil || current.range == nextCaret,
         sameEditor(current) || (isCodexComposer && current.isCodexComposer && sameWindow(current))
       {
@@ -764,16 +861,10 @@ struct EditTarget {
           initial != expected || current.range != range { return .verified(current) }
         if range == nil, let initial, let value = current.initial,
           Self.containsInsertion(text, from: initial, to: value) { return .verified(current) }
-        if expected == nil, let range, let currentField = current.element {
-          var inserted = CFRange(location: range.location, length: text.utf16.count)
-          var value: CFTypeRef?
-          if let parameter = AXValueCreate(.cfRange, &inserted),
-            AXUIElementCopyParameterizedAttributeValue(
-              currentField, kAXStringForRangeParameterizedAttribute as CFString,
-              parameter, &value) == .success, value as? String == text
-          {
-            return .verified(current)
-          }
+        if expected == nil, let range, let currentField = current.element,
+          await Self.stringForRangeOffMain(currentField, location: range.location, length: text.utf16.count) == text
+        {
+          return .verified(current)
         }
         if Self.staleValueCaretAdvanced(
           text, from: range, initial: initial,
@@ -782,7 +873,7 @@ struct EditTarget {
         {
           let timestamp = ProcessInfo.processInfo.systemUptime
           if let since = caretVerifiedAt {
-            if timestamp - since >= 0.1 { return .verifiedCaret(current) }
+            if timestamp - since >= caretConfirmDelay { return .verifiedCaret(current) }
           } else {
             caretVerifiedAt = timestamp
           }
@@ -795,7 +886,7 @@ struct EditTarget {
       if reportRejection, !confirmedUnchangedEditor(currentEditor) { stayedUnchanged = false }
       try? await Task.sleep(for: .milliseconds(16))
     } while ProcessInfo.processInfo.systemUptime < until
-    let finalEditor = Self.capture()
+    let finalEditor = await probeLiveEditor()
     if caretVerifiedAt != nil, let final = finalEditor,
       nextCaret == nil || final.range == nextCaret,
       sameEditor(final) || (isCodexComposer && final.isCodexComposer && sameWindow(final)),

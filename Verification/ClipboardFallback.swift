@@ -327,6 +327,64 @@ let now = { ProcessInfo.processInfo.systemUptime }
       try require(systemBoard.string(forType: .string) == "用户的新复制", "User copy was overwritten")
       print("No caret or Paste menu: ordered drafts, full clipboard restored, user copy wins")
 
+      let seed2 = NSPasteboardItem()
+      seed2.setString("原剪贴板", forType: .string)
+      seed2.setData(image, forType: .tiff)
+      let extra2 = NSPasteboardItem()
+      extra2.setData(bytes, forType: custom)
+      systemBoard.clearContents()
+      systemBoard.writeObjects([seed2, extra2])
+      ownedVersion = systemBoard.changeCount
+      overlay.show(.listening(.dictate))
+      overlay.show(.thinking)
+      overlay.bar.reach(.delivering)
+      let dispatchStart = now()
+      var dispatchedAt: TimeInterval?
+      var sawImmediateReceipt = false
+      let fastTask = Task { @MainActor in
+        try await DraftDelivery.deliver("即时反馈") {
+          dispatchedAt = now() - dispatchStart
+          overlay.finish(.pasteRequested)
+          sawImmediateReceipt = overlay.panel.isVisible && overlay.bar.accessibilityLabel() == "整理完成"
+        }
+      }
+      let idleWaitStart = now()
+      var idleResumedAt: TimeInterval?
+      let idleWaiter = Task { @MainActor in
+        try await DraftDelivery.waitForClipboardIdle()
+        idleResumedAt = now() - idleWaitStart
+      }
+      let cancelledIdle = Task { @MainActor in
+        try await DraftDelivery.waitForClipboardIdle()
+      }
+      try await Task.sleep(for: .milliseconds(25))
+      cancelledIdle.cancel()
+      do {
+        _ = try await cancelledIdle.value
+        try require(false, "waitForClipboardIdle ignored cancellation")
+      } catch is CancellationError {}
+
+      let fastDelivery = try await fastTask.value
+      ownedVersion = systemBoard.changeCount
+      _ = try await idleWaiter.value
+      guard case .pasteRequested = fastDelivery else {
+        throw VoiceError("Expected pasteRequested from PasteOnlyHost")
+      }
+      try require(
+        sawImmediateReceipt && (dispatchedAt ?? 99) < 0.15,
+        "onDispatched lagged on paste-only editor: \(dispatchedAt.map { "\($0)s" } ?? "nil")")
+      try require(
+        (idleResumedAt ?? 0) >= 0.8,
+        "waitForClipboardIdle resumed before background clipboard lease finished: \(idleResumedAt.map { "\($0)s" } ?? "nil")")
+      let restoredAfterFast = systemBoard.pasteboardItems ?? []
+      try require(
+        restoredAfterFast.count == 2 && restoredAfterFast[0].string(forType: .string) == "原剪贴板"
+          && restoredAfterFast[0].data(forType: .tiff) == image
+          && restoredAfterFast[1].data(forType: custom) == bytes,
+        "Multi-item clipboard not restored after immediate completion")
+      try await waitForDismissal()
+      print("Paste-only immediate feedback: onDispatched < 0.15s, clipboard idle sync and restore verified")
+
       if let index = CommandLine.arguments.firstIndex(of: "--switch-to"),
         let path = CommandLine.arguments.dropFirst(index + 1).first {
         let first = Task { @MainActor in try await DraftDelivery.deliver("切换前", clipboard: board) }

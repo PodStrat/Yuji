@@ -68,6 +68,8 @@ enum VoicePracticeState: Equatable {
   private var finishingCapture: Capture?
   private var selectionTask: Task<Void, Never>?
   private var renderTask: Task<Void, Never>?
+  private var deliveryEpoch: UInt64 = 0
+  private var pendingDeliveryCleanup = 0
   private let edits = CorrectionTracker()
   private var keysInstalled = false
   @Published private(set) var microphoneAllowed = false
@@ -365,6 +367,7 @@ enum VoicePracticeState: Equatable {
     }
   }
   private func scheduleIdle() {
+    guard !busy, pendingDeliveryCleanup == 0 else { return }
     updates.resumeIfIdle()
     speechSleepJob?.invalidate()
     writerSleepJob?.invalidate()
@@ -450,6 +453,13 @@ enum VoicePracticeState: Equatable {
 
   private func prepareVoiceCommand(in origin: NSRunningApplication?) {
     selectionTask = Task {
+      try? await DraftDelivery.waitForClipboardIdle()
+      guard !Task.isCancelled else { return }
+      guard NSWorkspace.shared.frontmostApplication == origin else {
+        selectionTask = nil
+        show(message: "选区已变化，请重新选择")
+        return
+      }
       let caret = EditTarget.capture(in: origin)
       let selection: RewriteSelection?
       if let origin { selection = try? await EditTarget.captureSelection(in: origin) }
@@ -508,6 +518,7 @@ enum VoicePracticeState: Equatable {
   }
 
   private func startCapture(_ purpose: CapturePurpose, in origin: NSRunningApplication?) {
+    deliveryEpoch &+= 1
     edits.finish()
     speechSleepJob?.invalidate()
     writerSleepJob?.invalidate()
@@ -708,25 +719,20 @@ enum VoicePracticeState: Equatable {
     try Task.checkCancellation()
     if let record { lexicon.saveDraft(text, id: record) }
     overlay.bar.reach(.delivering)
-    let delivery: DraftDelivery
-    let voiceMode: VoiceMode
-    switch capture.purpose {
-    case .compose(let caret, let version):
-      voiceMode = .rewrite
-      delivery = try await DraftDelivery.deliverComposition(text, to: caret, clipboardVersion: version)
-    case .rewrite(let selection):
-      voiceMode = .rewrite
-      delivery = try await DraftDelivery.deliver(text, replacing: selection, verifiedTargetOnly: verifiedRewriteOnly)
-    case .voice(let mode, _):
-      voiceMode = mode
-      delivery = try await DraftDelivery.deliver(text)
+    let voiceMode: VoiceMode = switch capture.purpose {
+    case .compose, .rewrite: .rewrite
+    case .voice(let mode, _): mode
     case .files, .practice:
       preconditionFailure("Only live text capture can paste")
     }
-    try Task.checkCancellation()
-    let unchanged: Bool
-    if case .unchanged = delivery { unchanged = true } else { unchanged = false }
-    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !unchanged {
+    let epoch = deliveryEpoch
+    var finishedUI = false
+    var recordedHistory = false
+    func recordHistoryIfNeeded(unchanged: Bool) {
+      guard !recordedHistory, !unchanged,
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      else { return }
+      recordedHistory = true
       clipboard.recordVoiceAsync(
         text: text,
         mode: voiceMode,
@@ -734,8 +740,60 @@ enum VoicePracticeState: Equatable {
         targetAppName: capture.origin?.localizedName ?? "",
         recognitionID: record)
     }
+    func finishUIImmediately(_ feedback: DraftDelivery) {
+      guard !finishedUI, working == capture.id else { return }
+      finishedUI = true
+      working = nil
+      renderTask = nil
+      if finishingCapture === capture { finishingCapture = nil }
+      pendingDeliveryCleanup += 1
+      overlay.finish(feedback)
+      CATransaction.flush()
+      recordHistoryIfNeeded(unchanged: false)
+    }
+    let delivery: DraftDelivery
+    do {
+      switch capture.purpose {
+      case .compose(let caret, let version):
+        delivery = try await DraftDelivery.deliverComposition(
+          text, to: caret, clipboardVersion: version,
+          onVerified: { finishUIImmediately(.pasteRequested) })
+      case .rewrite(let selection):
+        delivery = try await DraftDelivery.deliver(
+          text, replacing: selection, verifiedTargetOnly: verifiedRewriteOnly,
+          onVerified: { finishUIImmediately(.pasteRequested) })
+      case .voice:
+        delivery = try await DraftDelivery.deliver(
+          text, onDispatched: { finishUIImmediately(.pasteRequested) })
+      case .files, .practice:
+        preconditionFailure("Only live text capture can paste")
+      }
+    } catch {
+      if finishedUI {
+        pendingDeliveryCleanup = max(0, pendingDeliveryCleanup - 1)
+        scheduleIdle()
+        return
+      }
+      throw error
+    }
+    if finishedUI {
+      pendingDeliveryCleanup = max(0, pendingDeliveryCleanup - 1)
+      if case .voice(let learn, _) = capture.purpose, case .inserted(let target) = delivery,
+        target.tracksEdits, let record, deliveryEpoch == epoch, !busy
+      {
+        edits.track(target, text, id: record, mode: learn, lexicon: lexicon)
+      }
+      scheduleIdle()
+      return
+    }
+    try Task.checkCancellation()
+    let unchanged: Bool
+    if case .unchanged = delivery { unchanged = true } else { unchanged = false }
     working = nil
+    renderTask = nil
     overlay.finish(delivery)
+    CATransaction.flush()
+    recordHistoryIfNeeded(unchanged: unchanged)
     if case .voice(let learn, _) = capture.purpose, case .inserted(let target) = delivery,
       target.tracksEdits, let record {
       edits.track(target, text, id: record, mode: learn, lexicon: lexicon)
@@ -754,6 +812,7 @@ enum VoicePracticeState: Equatable {
   }
 
   func cancel() {
+    deliveryEpoch &+= 1
     if let id = working, filePanel.running == id {
       renderTask?.cancel()
       return

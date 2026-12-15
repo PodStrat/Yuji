@@ -154,6 +154,43 @@ enum DraftDelivery {
     checkPasteRequested(waitForCollapse: true)
     checkPasteRequested(waitForCollapse: false)
 
+    // .rewriting -> .rewritingParts must keep the progress ring & collapse state intact.
+    bar.configure(.listening(.rewrite), animate: false)
+    bar.configure(.rewriting, animate: true)
+    for _ in 0..<(rate / 3) { tick() }
+    bar.reach(.composing)
+    for _ in 0..<(rate / 3) { tick() }
+    let beforePartsStroke = ring.strokeEnd
+    precondition(capsule.frame.size == CGSize(width: 28, height: 28) && beforePartsStroke > 0.5)
+    bar.configure(.rewritingParts(1, 2), animate: true)
+    precondition(capsule.frame.size == CGSize(width: 28, height: 28) && ring.strokeEnd == beforePartsStroke)
+    precondition(bar.accessibilityLabel() == "改写中 1/2")
+    var partsCheckFrames = 0
+    bar.complete(.inserted) {}
+    while check.opacity == 0 && partsCheckFrames < rate {
+      tick()
+      partsCheckFrames += 1
+    }
+    let partsCheckDelay = Double(partsCheckFrames) / Double(rate)
+    precondition(check.opacity > 0 && partsCheckDelay < 0.15, "rewritingParts added extra collapse delay: \(partsCheckDelay)s")
+
+    // Fast mid-collapse completion (~0.10s into collapse) overlaps ring fill with remaining collapse.
+    bar.configure(.listening(.dictate), animate: false)
+    bar.configure(.thinking, animate: true)
+    let midCollapseFrames = max(1, Int((0.10 * Double(rate)).rounded()))
+    for _ in 0..<midCollapseFrames { tick() }
+    bar.complete(.inserted) {}
+    var midCheckFrames = midCollapseFrames
+    while check.opacity == 0 && midCheckFrames < rate {
+      tick()
+      midCheckFrames += 1
+    }
+    let totalMidDelay = Double(midCheckFrames) / Double(rate)
+    precondition(
+      check.opacity > 0 && capsule.frame.size == CGSize(width: 28, height: 28) && ring.strokeEnd == 1
+        && totalMidDelay < 0.28,
+      "Mid-collapse completion took too long: \(totalMidDelay)s")
+
     for style: VoiceNotice in [.info, .unchanged, .clipboard, .warning, .failure] {
       precondition(style.symbol != nil, "Missing notice symbol for \(style)")
     }

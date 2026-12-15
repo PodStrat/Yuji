@@ -215,7 +215,7 @@ final class VoiceBar: NSView {
     static let cancelFill = NSColor(white: 1, alpha: 0.13)
     static let buttonSize: CGFloat = 20
     static let transitionDuration: CGFloat = 0.24
-    static let ringFillDuration: CGFloat = 0.14
+    static let ringFillDuration: CGFloat = 0.09
     static let columnWidth: CGFloat = 2
     static let step: CGFloat = 3.5
     static let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
@@ -502,8 +502,10 @@ final class VoiceBar: NSView {
     let layout = Layout(content: next, maxWidth: maxWidth)
     // A new recording must not inherit the width or text of a pending notice.
     let changed = previous != nil && previous != next
+    let sameProgressChrome = previous?.kind == .progress && next.kind == .progress
+      && previous?.mode == next.mode && previous?.fileInput == next.fileInput
     let morph = changed && !(previous?.kind == .notice && compact)
-    if changed || previous == nil || !animated {
+    if (changed && !sameProgressChrome) || previous == nil || !animated {
       startLayout = morph ? currentLayout : layout
       endLayout = layout
       transition = animated && morph ? 0 : 1
@@ -580,7 +582,10 @@ final class VoiceBar: NSView {
       meterState.update(targetSample, dt: dt, reduceMotion: reduceMotion)
     } else if content?.kind != .notice {
       processingTime += dt
-      if content?.kind == .progress { journey.advance(reduceMotion ? 1 : dt) }
+      if content?.kind == .progress {
+        if !reduceMotion && processingTime >= Metrics.transitionDuration { transition = 1 }
+        journey.advance(reduceMotion ? 1 : dt)
+      }
     }
     render(reduceMotion: reduceMotion, settled: settled)
     if let completion, processingTime - completion.arrival >= completion.result.holdDuration,
@@ -646,8 +651,9 @@ final class VoiceBar: NSView {
   func complete(_ result: Completion, dismiss: @escaping () -> Void) {
     if !activeRunning || content?.kind != .progress { configure(.thinking, animate: true) }
     let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    // Even a fast insertion gets to finish collapsing before the ring closes.
-    let arrival = reduced ? processingTime : max(Metrics.transitionDuration, processingTime) + Metrics.ringFillDuration
+    // Overlap remaining capsule collapse with ring-closing so fast pastes feel immediate.
+    let remainingCollapse = max(0, (1 - transition) * Metrics.transitionDuration)
+    let arrival = reduced ? processingTime : processingTime + max(remainingCollapse, Metrics.ringFillDuration)
     completion = (result, arrival)
     dismissAfterCompletion = dismiss
     setAccessibilityLabel(result.label)
@@ -679,7 +685,7 @@ final class VoiceBar: NSView {
     let icon = copied ? clipboardIcon : completionCheck
     let other = copied ? completionCheck : clipboardIcon
     other.opacity = 0
-    guard elapsed >= 0 else {
+    guard elapsed >= 0, transition == 1 else {
       icon.opacity = 0
       return
     }
