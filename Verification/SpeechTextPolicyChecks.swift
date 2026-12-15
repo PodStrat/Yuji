@@ -28,6 +28,10 @@ import Foundation
       ("Check the API token!", "Check the API token", "en", "Check the API token"),
       ("检查 API token。", "Check the API token", "en", "Check the API token"),
       ("他问我怎么打开 Mac。然后就挂了！", "他问我怎么打开 Mac 然后就挂了", "zh", "他问我怎么打开 Mac。然后就挂了"),
+      ("1. 第一项  \n\n2. 第二项。", "第一点第一项，第二点第二项。", "zh", "1. 第一项\n\n2. 第二项"),
+      ("第一段\n\n\n\n第二段。", "第一段，第二段。", "zh", "第一段\n\n第二段"),
+      ("她问：“这周还能交付吗？”", "她问：「这周还能交付吗？」", "zh", "她问：「这周还能交付吗？」"),
+      ("她说：“好的。”", "她说：“好的。”", "zh", "她说：“好的。”"),
     ]
     for (draft, source, language, expected) in cases {
       precondition(SpeechTextPolicy.finishDictation(draft, source: source, language: language) == expected, draft)

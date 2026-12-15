@@ -28,6 +28,24 @@ struct WriterPromptContractChecks {
     precondition(!WriterPrompts.hasExplicitDraftTopic("帮我起草一封邮件。"))
     precondition(WriterPrompts.removePlaceholderExamples("请告诉我[建议时间，例如：本周三下午或周四上午]。") == "请告诉我[建议时间]。")
     precondition(WriterPrompts.removePlaceholderExamples("会在【日期，具体待定】讨论，例如先列问题。") == "会在【日期，具体待定】讨论，例如先列问题。")
+
+    let framed = try! DictationDraft.message("今天天气不错。", hints: "Preferred spelling: Yuji")
+    let expectedJSON = try! DictationDraft.input("今天天气不错。", hints: "Preferred spelling: Yuji")
+    precondition(framed.contains(expectedJSON))
+    precondition(!framed.contains("Explicit self-correction outside quotes"))
+
+    for retraction in ["周二上午十一点，不对，改到周五下午四点。", "会议在周三，说错了，是周五下午。"] {
+      let msg = try! DictationDraft.message(retraction, hints: "")
+      precondition(msg.contains("Explicit self-correction outside quotes"), retraction)
+    }
+    for nonRetraction in [
+      "她说的是“会议定在周四下午三点，不对，改到周五下午三点”。",
+      "登录超时现在是三十秒，改成十秒吧。",
+      "如果三点十五不合适，就改到四点半。",
+    ] {
+      let msg = try! DictationDraft.message(nonRetraction, hints: "")
+      precondition(!msg.contains("Explicit self-correction outside quotes"), nonRetraction)
+    }
     print("Writer prompt contract checks passed")
   }
 }

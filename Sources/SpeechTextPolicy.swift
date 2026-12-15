@@ -29,7 +29,9 @@ enum SpeechTextPolicy {
     let newHanLanguage = language == "en" && !hasChinese && hanCount(draft) >= 2
       && source.range(of: #"[A-Za-z]{2}"#, options: .regularExpression) != nil
     let candidate = (hasChinese && entirelyLatin) || newHanLanguage ? source : draft
-    let clean = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+    let clean = restoreExclusiveCornerQuotes(
+      normalizeLayout(candidate).trimmingCharacters(in: .whitespacesAndNewlines),
+      source: source)
     let raw = source.trimmingCharacters(in: .whitespacesAndNewlines)
     // Preserve punctuation that actually belongs to a URL (e.g. a final ?).
     // A model-appended period after an unchanged URL is still sentence punctuation.
@@ -53,6 +55,32 @@ enum SpeechTextPolicy {
     let endings = "。．.!！？?…"
     guard let last = clean.lastIndex(where: { !endings.contains($0) && !$0.isWhitespace }) else { return "" }
     return String(clean[...last])
+  }
+
+  private static func normalizeLayout(_ text: String) -> String {
+    text
+      .replacingOccurrences(of: "\r\n", with: "\n")
+      .replacingOccurrences(of: #"[ \t]+(?=\n)"#, with: "", options: .regularExpression)
+      .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+  }
+
+  private static func restoreExclusiveCornerQuotes(_ text: String, source: String) -> String {
+    func restore(
+      open: Character, close: Character, fromOpen: Character, fromClose: Character, in value: String
+    ) -> String {
+      guard source.contains(open), source.contains(close),
+        !source.contains(fromOpen), !source.contains(fromClose),
+        !value.contains(open), !value.contains(close)
+      else { return value }
+      let openCount = value.filter { $0 == fromOpen }.count
+      let closeCount = value.filter { $0 == fromClose }.count
+      guard openCount > 0, openCount == closeCount else { return value }
+      return value
+        .replacingOccurrences(of: String(fromOpen), with: String(open))
+        .replacingOccurrences(of: String(fromClose), with: String(close))
+    }
+    let primary = restore(open: "「", close: "」", fromOpen: "“", fromClose: "”", in: text)
+    return restore(open: "『", close: "』", fromOpen: "‘", fromClose: "’", in: primary)
   }
 
   static func removingRewriteLabel(_ text: String) -> String {

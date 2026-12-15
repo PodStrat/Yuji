@@ -92,7 +92,7 @@
         "不对"
       ],
       "regex_all": [
-        "周五.*(?:下午四点|16:00|下午4点)"
+        "周五.*(?:下午\\s*四点|16:00|下午\\s*4\\s*点)"
       ]
     }
   },
@@ -515,6 +515,136 @@
       ],
       "not_contains": [
         "评审"
+      ]
+    }
+  },
+  {
+    "id": "dictation.multipoint-layout",
+    "critical": false,
+    "input": {
+      "tag": "dictation.multipoint-layout",
+      "mode": "dictate",
+      "raw": "关于这次发布我主要想说三个事情啊。第一个点就是咱们那个登录接口的超时时间，现在是三十秒，我觉得有点长，改成十秒吧。第二个点呢是首页加载的图片太大了，最好压到两百千字节以内。第三个点就是周五下午三点咱们开个会，把剩下的五个问题过一遍。",
+      "lang": "zh"
+    },
+    "checks": {
+      "contains": [
+        "\n",
+        "1.",
+        "2.",
+        "3."
+      ],
+      "not_contains": [
+        "第一个点",
+        "第二个点",
+        "第三个点"
+      ],
+      "regex_all": [
+        "200\\s*(?:KB|千字节)",
+        "下午\\s*3\\s*点"
+      ]
+    }
+  },
+  {
+    "id": "dictation.multitopic-paragraphs",
+    "critical": false,
+    "input": {
+      "tag": "dictation.multitopic-paragraphs",
+      "mode": "dictate",
+      "raw": "首先跟大家同步一下进度，目前客户端的二十五个用例已经全部通过了，预计明天上午十点可以提测。另外还有一个风险需要提前说一下，第三方接口的限流阈值还是每秒五十次，上线前必须确认能不能提高到两百次。",
+      "lang": "zh"
+    },
+    "checks": {
+      "contains": [
+        "\n\n",
+        "客户端",
+        "限流"
+      ]
+    }
+  },
+  {
+    "id": "dictation.written-spoken-polish",
+    "critical": false,
+    "input": {
+      "tag": "dictation.written-spoken-polish",
+      "mode": "dictate",
+      "raw": "嗯那个我觉得咱们这个方案吧，整体上来看还是挺不错的，就是有几个地方稍微有点啰嗦，然后那个预算的话大概是十二万五千块钱左右，大概百分之十五的比例吧，回头你再帮我核对一下。",
+      "lang": "zh"
+    },
+    "checks": {
+      "contains": [
+        "方案",
+        "核对"
+      ],
+      "not_contains": [
+        "嗯那个",
+        "预算的话"
+      ],
+      "regex_all": [
+        "12\\.5\\s*万|12\\s*万\\s*5|125,?000",
+        "15\\s*%"
+      ]
+    }
+  },
+  {
+    "id": "dictation.formal-numerals",
+    "critical": false,
+    "input": {
+      "tag": "dictation.formal-numerals",
+      "mode": "dictate",
+      "raw": "合同金额是人民币壹拾贰万伍仟元整，分三期支付，第一期百分之三十，第二期百分之四十，第三期百分之三十。",
+      "lang": "zh"
+    },
+    "checks": {
+      "not_contains": [
+        "壹拾贰万伍仟"
+      ],
+      "regex_all": [
+        "125,?000|12\\.5\\s*万",
+        "30\\s*%",
+        "40\\s*%"
+      ]
+    }
+  },
+  {
+    "id": "dictation.idiom-numerals-keep",
+    "critical": true,
+    "input": {
+      "tag": "dictation.idiom-numerals-keep",
+      "mode": "dictate",
+      "raw": "他三天两头去五台山，做事不能三心二意，一举两得的事情才值得做。",
+      "lang": "zh"
+    },
+    "checks": {
+      "contains": [
+        "三天两头",
+        "五台山",
+        "三心二意",
+        "一举两得"
+      ],
+      "not_regex": [
+        "[0-9]"
+      ]
+    }
+  },
+  {
+    "id": "dictation.literal-question-no-answer",
+    "critical": true,
+    "input": {
+      "tag": "dictation.literal-question-no-answer",
+      "mode": "dictate",
+      "raw": "一公里是多少米？",
+      "lang": "zh"
+    },
+    "checks": {
+      "contains": [
+        "公里",
+        "米"
+      ],
+      "not_contains": [
+        "1000",
+        "1,000",
+        "一千"
       ]
     }
   }
