@@ -34,7 +34,8 @@ enum DraftDelivery {
       journey.reach(.delivering)
       waitForFrames(rate)
       precondition(journey.position == VoiceStage.delivering.stop && journey.position < 1)
-      checkProgressRing(rate: rate)
+      checkProgressRing(rate: rate, reduceMotion: false)
+      checkProgressRing(rate: rate, reduceMotion: true)
       print("PASS at \(rate) Hz: stage stops, centered ring, checkmark, yellow clipboard and warning notice")
     }
     precondition(VoiceOverlay.feedback(for: .inserted) == .complete(.inserted))
@@ -46,8 +47,9 @@ enum DraftDelivery {
         == .notice("未确认写入，可在识别历史查看", style: .warning))
   }
 
-  private static func checkProgressRing(rate: Int) {
+  private static func checkProgressRing(rate: Int, reduceMotion: Bool) {
     let bar = VoiceBar(frame: NSRect(x: 0, y: 0, width: 320, height: 64))
+    bar.reduceMotionOverride = reduceMotion
     bar.configure(.listening(.dictate), animate: false)
     defer { bar.setActive(false) }
     guard let capsule = bar.layer?.sublayers?.first, let elements = capsule.sublayers?.first?.sublayers,
@@ -110,7 +112,7 @@ enum DraftDelivery {
         if startedSmall && icon.transform.m11 > 1 { overshot = true }
       }
       precondition(icon.opacity == 1 && abs(icon.transform.m11 - 1) < 0.001)
-      precondition(overshot == !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+      precondition(overshot == !reduceMotion)
     }
 
     let accent = ring.strokeColor

@@ -268,6 +268,11 @@ final class VoiceBar: NSView {
     }
   }
 
+  var reduceMotionOverride: Bool?
+  private var shouldReduceMotion: Bool {
+    reduceMotionOverride ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+  }
+
   private let capsule = CALayer()
   fileprivate var visibleSize: CGSize { capsule.frame.size }
   private let surface = CAGradientLayer()
@@ -358,7 +363,7 @@ final class VoiceBar: NSView {
       // Center the symbol, excluding the extra space above its clip.
       clipboardIcon.contentsRect.origin.y = clipboard.alignmentRect.midY / clipboard.size.height - 0.5
     }
-    render(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    render(reduceMotion: shouldReduceMotion)
   }
 
   private func setSymbol(_ image: NSImage?, on icon: CALayer) {
@@ -491,7 +496,7 @@ final class VoiceBar: NSView {
     completion = nil
     dismissAfterCompletion = nil
     let next = BarContent(phase, previous: previous)
-    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    let reduceMotion = shouldReduceMotion
     let animated = animate && !reduceMotion
     CATransaction.begin()
     CATransaction.setDisableActions(true)
@@ -505,7 +510,7 @@ final class VoiceBar: NSView {
     let sameProgressChrome = previous?.kind == .progress && next.kind == .progress
       && previous?.mode == next.mode && previous?.fileInput == next.fileInput
     let morph = changed && !(previous?.kind == .notice && compact)
-    if (changed && !sameProgressChrome) || previous == nil || !animated {
+    if (changed && !sameProgressChrome) || previous == nil || !animate {
       startLayout = morph ? currentLayout : layout
       endLayout = layout
       transition = animated && morph ? 0 : 1
@@ -574,7 +579,7 @@ final class VoiceBar: NSView {
   }
 
   func advance(dt: CGFloat) {
-    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    let reduceMotion = shouldReduceMotion
     let settled = entryProgress == 1 && transition == 1
     entryProgress = reduceMotion ? 1 : min(1, entryProgress + dt / 0.16)
     transition = reduceMotion ? 1 : min(1, transition + dt / Metrics.transitionDuration)
@@ -650,7 +655,7 @@ final class VoiceBar: NSView {
 
   func complete(_ result: Completion, dismiss: @escaping () -> Void) {
     if !activeRunning || content?.kind != .progress { configure(.thinking, animate: true) }
-    let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    let reduced = shouldReduceMotion
     // Overlap remaining capsule collapse with ring-closing so fast pastes feel immediate.
     let remainingCollapse = max(0, (1 - transition) * Metrics.transitionDuration)
     let arrival = reduced ? processingTime : processingTime + max(remainingCollapse, Metrics.ringFillDuration)
@@ -698,7 +703,7 @@ final class VoiceBar: NSView {
   }
 
   private func updateButtons() {
-    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    let reduceMotion = shouldReduceMotion
     CATransaction.begin()
     CATransaction.setAnimationDuration(reduceMotion ? 0 : 0.09)
     CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
