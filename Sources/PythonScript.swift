@@ -31,18 +31,41 @@ struct PythonScript: Sendable {
     self.inputTypes = inputTypes
     var lines = source.trimmingCharacters(in: .whitespacesAndNewlines)
       .replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-    if lines.count > 2, ["```python", "```py", "```"].contains(lines.first?.lowercased()),
-      lines.last == "```" {
+    if lines.count > 2,
+      ["```python", "```py", "```"].contains(lines.first?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""),
+      lines.last?.trimmingCharacters(in: .whitespaces) == "```" {
       lines.removeFirst()
       lines.removeLast()
+      while lines.first?.trimmingCharacters(in: .whitespaces).isEmpty == true { lines.removeFirst() }
+      while lines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { lines.removeLast() }
     }
-    let header = "# output: "
+    var constraints = try FileRequirements(instruction)
+    if !inputTypes.isEmpty {
+      constraints.inputFormat = inputTypes.contains(",") ? nil : inputTypes
+      constraints.textInput = inputTypes.components(separatedBy: ", ").allSatisfy {
+        ["txt", "md", "json", "csv"].contains($0)
+      }
+    }
+    let header = "# output:"
     let single = lines.contains { $0.hasPrefix("def process(") }
     let many = lines.contains { $0.hasPrefix("def process_many(") }
-    guard let first = lines.first?.lowercased(), first.hasPrefix(header),
-      let format = Format(rawValue: String(first.dropFirst(header.count))),
-      source.utf8.count <= 24_000, !source.contains("\0"), single != many
-    else { throw VoiceError("未能生成功能，请说明需要的输出格式") }
+    guard source.utf8.count <= 24_000, !source.contains("\0"), single != many else {
+      throw VoiceError("未能生成功能，请说明需要的输出格式")
+    }
+    let first = lines.first?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+    let format: Format
+    if first.hasPrefix(header) {
+      let raw = String(first.dropFirst(header.count)).trimmingCharacters(in: .whitespaces)
+      guard let parsed = Format(rawValue: raw) else {
+        throw VoiceError("未能生成功能，请说明需要的输出格式")
+      }
+      format = parsed
+    } else if let inferred = constraints.format ?? (constraints.verticalStack ? .png : nil) {
+      format = inferred
+      lines.insert("# output: \(inferred.rawValue)", at: 0)
+    } else {
+      throw VoiceError("首行必须写明输出格式注释，例如 # output: jpg（不要使用 Markdown 代码块）。未能生成功能，请说明需要的输出格式")
+    }
     combinesFiles = many
     checkPDFPages = many && format == .pdf
       && instruction.range(of: #"(?i)提取|筛选|删除|移除|跳过|仅|只保留|拼成一页|extract|skip|remove|only"#,
@@ -53,13 +76,6 @@ struct PythonScript: Sendable {
     self.format = format
     self.instruction = instruction
     code = lines.joined(separator: "\n")
-    var constraints = try FileRequirements(instruction)
-    if !inputTypes.isEmpty {
-      constraints.inputFormat = inputTypes.contains(",") ? nil : inputTypes
-      constraints.textInput = inputTypes.components(separatedBy: ", ").allSatisfy {
-        ["txt", "md", "json", "csv"].contains($0)
-      }
-    }
     requirements = constraints
     try requirements.verifyFormat(format)
   }
@@ -87,6 +103,9 @@ struct PythonScript: Sendable {
           case "pdf": samples.append(try Self.testPDF())
           case "json": samples.append(Data(#"[{"name":"Alice","value":12}]"#.utf8))
           case "txt", "md", "csv": samples.append(Data("name,value\nAlice,12\n".utf8))
+          case "jpg", "jpeg": samples.append(try Self.testImage(width: 48, type: .jpeg))
+          case "heic", "heif": samples.append(try Self.testImage(width: 48, type: .heic))
+          case "png": samples.append(try Self.testImage(width: 48, type: .png, alpha: true))
           default: samples.append(try Self.testImage(width: 48))
           }
         }
@@ -96,6 +115,9 @@ struct PythonScript: Sendable {
           additionalCount: samples.count - 1, load: { index, _ in samples[index + 1] })
       } else {
         for sample in samples { try await test(sample, requireProgress: requireProgress) }
+        if format == .jpg && inputTypes.components(separatedBy: ", ").contains("png") {
+          try await test(Self.testPalettePNG(width: 48), requireProgress: requireProgress)
+        }
       }
       return
     }
@@ -108,7 +130,7 @@ struct PythonScript: Sendable {
     } else if code.contains("import qrcode") || code.contains("from qrcode") {
       try await test(Data("https://example.com".utf8), requireProgress: requireProgress)
     } else if !requirements.textInput && (format.imageType != nil || format == .pdf ||
-      ["png", "jpg", "jpeg", "webp", "heic", "heif"].contains(requirements.inputFormat ?? "")) {
+      ["png", "jpg", "jpeg", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "gif"].contains(requirements.inputFormat ?? "")) {
       // An explicit fixed size may legitimately be impossible on a large noisy input.
       let dimensions = requirements.keepDimensions || requirements.width != nil || requirements.height != nil
       var size = 48
@@ -121,6 +143,15 @@ struct PythonScript: Sendable {
       }
       for width in dimensions || requirements.byteLimit == nil ? [size] : [48, 1800] {
         try await test(Self.testImage(width: width), requireProgress: requireProgress)
+      }
+      if !combinesFiles && format.imageType != nil && size <= 64 {
+        try await test(Self.testImage(width: size, type: .png, alpha: true), requireProgress: requireProgress)
+        if format == .jpg || requirements.inputFormat == "png" || requirements.inputFormat == nil {
+          try await test(Self.testPalettePNG(width: size), requireProgress: requireProgress)
+        }
+        if requirements.width == nil && requirements.height == nil {
+          try await test(Self.testImage(width: size, type: .jpeg, orientation: 6), requireProgress: requireProgress)
+        }
       }
     } else if requirements.inputFormat == nil || requirements.textInput {
       let fixture: String
@@ -182,24 +213,102 @@ struct PythonScript: Sendable {
   }
 
   // Test both branches of size-sensitive generated code without exposing any personal image.
-  static func testImage(width: Int, color: UInt32? = nil, type: UTType = .png) throws -> Data {
-    let height = width * 2 / 3
+  static func testImage(width: Int, color: UInt32? = nil, type: UTType = .png, alpha: Bool = false,
+    orientation: Int = 1
+  ) throws -> Data {
+    let height = max(2, width * 2 / 3)
     let data = NSMutableData()
+    let bitmapInfo = alpha ? CGImageAlphaInfo.premultipliedLast.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue
     guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
       bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+      bitmapInfo: bitmapInfo),
       let pixels = context.data?.bindMemory(to: UInt32.self, capacity: width * height),
       let output = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
     else { throw VoiceError("无法准备脚本测试图片") }
+    if alpha {
+      context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+    }
+    let marginX = alpha ? max(1, width / 8) : 0
+    let marginY = alpha ? max(1, height / 8) : 0
     var seed: UInt32 = 42
-    for index in 0..<(width * height) {
-      seed = seed &* 1664525 &+ 1013904223
-      pixels[index] = color ?? (seed | 0xff000000)
+    for y in marginY..<(height - marginY) {
+      for x in marginX..<(width - marginX) {
+        seed = seed &* 1664525 &+ 1013904223
+        pixels[y * width + x] = color ?? (seed | 0xff000000)
+      }
     }
     guard let image = context.makeImage() else { throw VoiceError("无法创建脚本测试图片") }
-    CGImageDestinationAddImage(output, image, nil)
+    let props: CFDictionary? = orientation == 1 ? nil : [kCGImagePropertyOrientation: orientation] as CFDictionary
+    CGImageDestinationAddImage(output, image, props)
     guard CGImageDestinationFinalize(output) else { throw VoiceError("无法编码脚本测试图片") }
     return data as Data
+  }
+
+  // Deterministic indexed-color (Pillow mode "P") PNG for catching palette JPEG save bugs offline.
+  static func testPalettePNG(width: Int = 48) throws -> Data {
+    let height = max(2, width * 2 / 3)
+    func crc32(_ bytes: Data) -> UInt32 {
+      var crc: UInt32 = 0xffff_ffff
+      for byte in bytes {
+        crc ^= UInt32(byte)
+        for _ in 0..<8 {
+          let mask = (crc & 1) != 0 ? UInt32(0xedb8_8320) : 0
+          crc = (crc >> 1) ^ mask
+        }
+      }
+      return crc ^ 0xffff_ffff
+    }
+    func appendBE(_ target: inout Data, _ value: UInt32) {
+      var big = value.bigEndian
+      withUnsafeBytes(of: &big) { target.append(contentsOf: $0) }
+    }
+    func chunk(_ kind: String, _ payload: Data) -> Data {
+      var out = Data()
+      appendBE(&out, UInt32(payload.count))
+      let body = Data(kind.utf8) + payload
+      out.append(body)
+      appendBE(&out, crc32(body))
+      return out
+    }
+    var ihdr = Data()
+    appendBE(&ihdr, UInt32(width))
+    appendBE(&ihdr, UInt32(height))
+    ihdr.append(contentsOf: [8, 3, 0, 0, 0]) // 8-bit indexed color, zlib, standard filter, non-interlaced
+    let plte = Data([0, 0, 0, 255, 255, 255, 220, 40, 40])
+    var raw = Data(capacity: height * (width + 1))
+    for y in 0..<height {
+      raw.append(0)
+      for x in 0..<width {
+        raw.append(UInt8(((x / 4) + (y / 4)) % 3))
+      }
+    }
+    var zlib = Data([0x78, 0x01])
+    var offset = 0
+    while offset < raw.count {
+      let len = min(65_535, raw.count - offset)
+      let isFinal: UInt8 = (offset + len == raw.count) ? 1 : 0
+      zlib.append(isFinal)
+      let u16 = UInt16(len)
+      let nlen = ~u16
+      zlib.append(UInt8(u16 & 0xff))
+      zlib.append(UInt8((u16 >> 8) & 0xff))
+      zlib.append(UInt8(nlen & 0xff))
+      zlib.append(UInt8((nlen >> 8) & 0xff))
+      zlib.append(raw[offset..<(offset + len)])
+      offset += len
+    }
+    var s1: UInt32 = 1, s2: UInt32 = 0
+    for byte in raw {
+      s1 = (s1 + UInt32(byte)) % 65_521
+      s2 = (s2 + s1) % 65_521
+    }
+    appendBE(&zlib, (s2 << 16) | s1)
+    var png = Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    png.append(chunk("IHDR", ihdr))
+    png.append(chunk("PLTE", plte))
+    png.append(chunk("IDAT", zlib))
+    png.append(chunk("IEND", Data()))
+    return png
   }
 
   func checkSyntax(requireProgress: Bool = false) async throws {
@@ -226,7 +335,9 @@ struct PythonScript: Sendable {
     func normalized(_ bytes: Data, _ image: ImageInfo?) throws -> Data {
       if requirements.textInput && image != nil { throw VoiceError("这次操作需要文字文件，请重新选择") }
       let flatten = image?.alpha == true && format == .jpg && requirements.whiteBackground
-      if let image, flatten || [UTType.heic.identifier, UTType.heif.identifier].contains(image.type) {
+      var normalizedTypes: Set<String> = [UTType.heic.identifier, UTType.heif.identifier]
+      if let avif = UTType("public.avif")?.identifier { normalizedTypes.insert(avif) }
+      if let image, flatten || normalizedTypes.contains(image.type) {
         return try image.normalizedPNG(flatten: flatten)
       }
       return bytes
@@ -296,7 +407,7 @@ struct PythonScript: Sendable {
     } else if format == .pdf {
       let pages = try Self.pdfPages(data)
       if checkPDFPages, let expectedPages {
-        guard pages == expectedPages else { throw FileAuditFailure("合并后的 PDF 页数不符，未保存文件") }
+        guard pages == expectedPages else { throw FileAuditFailure("合并后的 PDF 页数不符，未保存文件", dimension: "合并页数") }
         checks.append("合并前后总页数")
       }
     } else if let type = format.imageType {
@@ -330,6 +441,11 @@ struct ScriptDiagnostic: LocalizedError {
     var remedy = hint
     if kind == "TypeError" && (statement.contains("track(") || statement.contains("progress(")) {
       remedy = "Use track(items) or progress(done, total) with positional arguments only. Remove all extra options."
+    } else if kind == "KeyError" && statement.localizedCaseInsensitiveContains(".save(")
+      && statement.localizedCaseInsensitiveContains("jpg") {
+      remedy = "Pillow requires format='JPEG' (not 'JPG'), or use yuji_ops.save_image(img, 'JPEG')."
+    } else if kind == "AttributeError" && statement.contains("ANTIALIAS") {
+      remedy = "Image.ANTIALIAS was removed in Pillow 10+. Use Image.Resampling.LANCZOS."
     }
     return "\(kind) at line \(line): \(statement.prefix(320))\n\(remedy)"
   }
@@ -479,13 +595,34 @@ enum PythonSandbox {
         sys.exit(75)
     except PermissionError:
         sys.exit(76)
+    except OSError as error:
+        msg = str(error).lower()
+        if 'cannot write mode' in msg or 'cannot save' in msg:
+            fail(89, error)
+        if 'truncated' in msg or 'broken data' in msg or 'cannot identify' in msg:
+            sys.exit(75)
+        fail(90, error)
     except (KeyError, IndexError) as error:
         fail(77 if isinstance(error, KeyError) else 87, error)
     except ValueError as error:
+        msg = str(error).lower()
+        if 'closed file' in msg:
+            fail(91, error)
+        if 'unpack' in msg:
+            fail(92, error)
         fail(80, error)
     except MemoryError:
         sys.exit(78)
     except TypeError as error:
+        msg = str(error).lower()
+        if 'keyword argument' in msg:
+            fail(93, error)
+        if 'bytes-like' in msg:
+            fail(96, error)
+        if any(k in msg for k in ('must be str', 'expected str', 'return strings', 'str, not bytes', 'bytes, not str')):
+            fail(94, error)
+        if 'not subscriptable' in msg or 'not iterable' in msg:
+            fail(95, error)
         fail(83, error)
     except NameError as error:
         fail(84, error)
@@ -687,6 +824,22 @@ enum PythonSandbox {
       case 85: throw diagnostic("AttributeError", "检查对象类型及该类型支持的方法")
       case 86: throw diagnostic("ZeroDivisionError", "处理分母为零的情况")
       case 88: throw diagnostic("Exception", "检查此处操作和输入类型")
+      case 89:
+        throw diagnostic("ImageModeError", "目标图片格式不支持当前色彩或透明通道模式（如 RGBA/LA/P/CMYK）。建议用 yuji_ops.save_image(img, 'JPEG')，或先铺底并调用 .convert('RGB')")
+      case 90:
+        throw diagnostic("OSError", "图片编码或内存流读写失败，请检查输出格式名（如 'JPEG' 而非 'JPG'）、色彩模式以及 BytesIO 位置")
+      case 91:
+        throw diagnostic("ValueError", "内存流（BytesIO/StringIO）已关闭。请在 with 块内部调用 .getvalue()，或不使用 with 直接创建流")
+      case 92:
+        throw diagnostic("ValueError", "解包数量与每行字段数不匹配，请先检查 len(row) 再取值")
+      case 93:
+        throw diagnostic("TypeError", "传入了不支持的关键字参数（例如 csv.reader 不接受 newline，newline 应传给 io.StringIO；track/progress 不接受额外选项）")
+      case 94:
+        throw diagnostic("TypeError", "bytes 与 str 类型混用：处理文本或 CSV 前先调用 decode_text(data) 或 data.decode('utf-8-sig')，返回前再 .encode('utf-8')")
+      case 95:
+        throw diagnostic("TypeError", "对象不可迭代或不可下标访问（可能为 None 或生成器），请先检查类型或转为 list")
+      case 96:
+        throw diagnostic("TypeError", "期望 bytes 对象，但传入了其他类型（如 list、str 或 Image）。请确认传入的是单个文件的 bytes，而非 files 列表或 Image 对象")
       default: throw VoiceError("文件处理失败，请检查输入格式或重新生成功能")
       }
     }

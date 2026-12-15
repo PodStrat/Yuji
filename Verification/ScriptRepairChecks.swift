@@ -155,5 +155,63 @@ struct VoiceError: LocalizedError {
     let unchanged = try await PythonSandbox.repair(unsafe)
     precondition(unsafe == unchanged)
     print("PASS shadowed helpers, computed options and unknown modules are not auto-edited")
+
+    let jpgAndAntialias = """
+      # output: jpg
+      import io
+      from PIL import Image
+      def process(data):
+          img = open_image(data)
+          resize_image(img, max_edge=24)
+          buf = io.BytesIO()
+          img.resize((24, 16), Image.ANTIALIAS).convert('RGB').save(buf, format='jpg')
+          return buf.getvalue()
+      """
+    let autoOps = try await PythonScript(jpgAndAntialias, instruction: "转为 JPG").repairingDraft()
+    precondition(autoOps.code.contains("from yuji_ops import") && autoOps.code.contains("open_image") && autoOps.code.contains("resize_image"))
+    precondition(autoOps.code.contains("img = resize_image(img, max_edge=24)"))
+    precondition(autoOps.code.contains("Image.Resampling.LANCZOS") && !autoOps.code.contains("ANTIALIAS"))
+    precondition(autoOps.code.contains("'JPEG'") && !autoOps.code.contains("'jpg'"))
+    precondition(autoOps.code.contains("from yuji_progress import progress"))
+    try await autoOps.preflight(requireProgress: true)
+
+    let shadowedImage = """
+      # output: txt
+      from yuji_progress import progress
+      def process(data):
+          class Image:
+              ANTIALIAS = 1
+          progress(1, 1)
+          return str(Image.ANTIALIAS).encode()
+      """
+    let repairedShadowed = try await PythonSandbox.repair(shadowedImage)
+    precondition(repairedShadowed == shadowedImage)
+
+    let round1 = good.replacingOccurrences(of: "return data.upper()", with: "return unknown_one(data)")
+    let round2 = good.replacingOccurrences(of: "return data.upper()", with: "return 1 // 0")
+    @MainActor final class FeedbackLog {
+      var entries: [String] = []
+      func append(_ value: String) -> Int {
+        entries.append(value)
+        return entries.count
+      }
+    }
+    let log = FeedbackLog()
+    let ledgerRecovered = try await FileScriptLoop.prepare(instruction: "转大写", many: false, generate: { feedback in
+      let count = await log.append(feedback)
+      switch count {
+      case 1: return round1
+      case 2: return round2
+      default: return good
+      }
+    }, trial: { code in
+      try await code.run(on: input, load: { _, _ in fatalError() })
+    })
+    let seenFeedback = log.entries
+    precondition(ledgerRecovered.script.code == good && seenFeedback.count == 3)
+    precondition(seenFeedback[2].contains("Round 1") && seenFeedback[2].contains("NameError"))
+    precondition(seenFeedback[2].contains("Round 2") && seenFeedback[2].contains("ZeroDivisionError"))
+    precondition(!seenFeedback[2].contains("confidential-753"))
+    print("PASS JPG/ANTIALIAS/yuji_ops AST repair, shadowed safety, and multi-round failure ledger")
   }
 }

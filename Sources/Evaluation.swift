@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import MLX
+import UniformTypeIdentifiers
 
 struct Evaluation {
   static func drafts(_ path: String, modelDirectory: URL? = nil) async throws {
@@ -435,12 +436,14 @@ enum PythonRuntimeCheck {
     let script = try PythonScript("""
       # output: jpg
       from yuji_progress import progress
+      from yuji_ops import open_image, save_image, decode_text
       import csv, io, json, os, sys, PIL
       from PIL import Image, ImageOps, features
       def process(data):
           assert not os.environ and sys.flags.no_site and sys.flags.safe_path
           assert sys.version_info[:3] == (3, 13, 17) and PIL.__version__ == '13.0.0'
           assert features.check('jpg') and features.check('webp')
+          assert decode_text(b'\\xef\\xbb\\xbfYuji') == 'Yuji'
           root = os.path.dirname(os.path.dirname(sys.executable)) + '/'
           assert all(path.startswith(root) for path in sys.path + [PIL.__file__, Image.core.__file__])
           import importlib.metadata
@@ -451,13 +454,14 @@ enum PythonRuntimeCheck {
               module = importlib.import_module(package['module'])
               assert module.__file__.startswith(root + 'Resources/lib/office/')
               assert importlib.metadata.version(package['name']) == package['version']
-          out = io.BytesIO()
-          ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert('RGB').save(out, 'JPEG')
+          out = save_image(open_image(data), 'JPEG', report_progress=True)
           progress(1, 1)
-          return out.getvalue()
+          return out
       """, instruction: "")
-    let jpeg = try await script.execute(on: PythonScript.testImage(width: 48), requireProgress: true)
-    print("PASS bundled Python 3.13.17 + Pillow 13.0.0 + yuji_progress + offline Office catalog, sandbox PNG -> JPEG (\(jpeg.count) bytes)")
+    let jpeg = try await script.execute(on: PythonScript.testImage(width: 48, alpha: true), requireProgress: true)
+    let paletteJpeg = try await script.execute(on: PythonScript.testPalettePNG(width: 48), requireProgress: true)
+    precondition(jpeg.starts(with: [0xff, 0xd8]) && paletteJpeg.starts(with: [0xff, 0xd8]))
+    print("PASS bundled Python 3.13.17 + Pillow 13.0.0 + yuji_progress + yuji_ops + offline Office catalog, sandbox RGBA/Palette PNG -> JPEG (\(jpeg.count)/\(paletteJpeg.count) bytes)")
   }
 }
 
@@ -476,6 +480,7 @@ enum VoiceTaskCheck {
       let expectedFiles: [String]?
       let expectedAudit: String?
       let testLongImage: Bool?
+      let testBatchImages: Bool?
     }
     let cases: [Scenario]
   }
@@ -504,6 +509,14 @@ enum VoiceTaskCheck {
         "request": scenario.request, "transcript": request, "actual": actual,
         "expected": scenario.expected, "routing_ms": routingTime,
       ]
+      actor DraftRecorder {
+        var lastDraft = ""
+        func record(_ value: String) -> String {
+          lastDraft = value
+          return value
+        }
+      }
+      let recorder = DraftRecorder()
       if passed, scenario.testLongImage == true {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -515,9 +528,11 @@ enum VoiceTaskCheck {
           try data.write(to: url)
           return TaskFile(path: url.path)
         }
+        let profile = await InputProfile.inspect(files)
         let result = await FileBatch.run(files: files, instruction: request) { feedback in
-          try await writer.pythonSource(request, many: FileScriptLoop.combines(request),
-                                        inputTypes: FileBatch.inputTypes(files), feedback: feedback)
+          let draft = try await writer.pythonSource(request, many: FileScriptLoop.combines(request),
+                                                    inputTypes: profile.inputTypes, inputProfile: profile.promptSummary, feedback: feedback)
+          return await recorder.record(draft)
         }
         row["summary"] = result.historySummary
         row["audit"] = result.auditSummary
@@ -528,6 +543,43 @@ enum VoiceTaskCheck {
           row["size"] = [image.width, image.height]
           passed = passed && image.width == 360 && image.height == 520
         } else { passed = false }
+        if !passed { row["lastDraft"] = await recorder.lastDraft }
+      } else if passed, scenario.testBatchImages == true {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let specs: [(name: String, data: Data, expectedWidth: Int, expectedHeight: Int)] = [
+          ("photo-0.png", try PythonScript.testImage(width: 120, type: .png, alpha: true), 120, 80),
+          ("photo-1.png", try PythonScript.testPalettePNG(width: 96), 96, 64),
+          ("photo-2.jpg", try PythonScript.testImage(width: 80, type: .jpeg, orientation: 6), 53, 80),
+        ]
+        let files = try specs.map { spec in
+          let url = folder.appendingPathComponent(spec.name)
+          try spec.data.write(to: url)
+          return TaskFile(path: url.path)
+        }
+        let profile = await InputProfile.inspect(files)
+        let many = FileScriptLoop.combines(request)
+        let result = await FileBatch.run(files: files, instruction: request) { feedback in
+          let draft = try await writer.pythonSource(request, many: many, inputTypes: profile.inputTypes,
+                                                    inputProfile: profile.promptSummary, feedback: feedback)
+          return await recorder.record(draft)
+        }
+        row["summary"] = result.historySummary
+        row["audit"] = result.auditSummary
+        row["script"] = result.program?.code
+        row["repairRounds"] = result.repairRounds
+        passed = result.successful && !result.combined && result.outputs.count == 3
+          && result.auditChecks["缩略图比对"] == 3 && result.auditChecks["宽高比"] == 3
+        if passed {
+          for (output, spec) in zip(result.outputs, specs) {
+            guard let info = try ImageInfo(Data(contentsOf: output.url)),
+              info.type == UTType.jpeg.identifier,
+              info.width == spec.expectedWidth, info.height == spec.expectedHeight
+            else { passed = false; break }
+          }
+        }
+        if !passed { row["lastDraft"] = await recorder.lastDraft }
       } else if passed, let inputs = scenario.selectedTextFiles, let expected = scenario.expectedFiles {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -537,9 +589,12 @@ enum VoiceTaskCheck {
           try Data(text.utf8).write(to: url)
           return TaskFile(path: url.path)
         }
+        let profile = await InputProfile.inspect(files)
         let many = files.count > 1 && FileScriptLoop.combines(request)
         let result = await FileBatch.run(files: files, instruction: request) { feedback in
-          try await writer.pythonSource(request, many: many, inputTypes: FileBatch.inputTypes(files), feedback: feedback)
+          let draft = try await writer.pythonSource(request, many: many, inputTypes: profile.inputTypes,
+                                                    inputProfile: profile.promptSummary, feedback: feedback)
+          return await recorder.record(draft)
         }
         let outputs = try result.outputs.map { try String(contentsOf: $0.url, encoding: .utf8) }
         row["output"] = outputs
@@ -550,16 +605,28 @@ enum VoiceTaskCheck {
         if let check = scenario.expectedAudit {
           passed = passed && result.auditChecks[check] == expected.count
         }
+        if !passed { row["lastDraft"] = await recorder.lastDraft }
       } else if passed, let expectedFormat = scenario.expectedFormat {
-        let script = try await writer.makePythonScript(request)
-        row["script"] = script.code
-        passed = script.format.rawValue == expectedFormat
-        if let source = scenario.source {
-          let bytes = try await script.execute(on: Data(source.utf8))
-          let text = String(decoding: bytes, as: UTF8.self)
-          row["output"] = text
-          passed = passed && (scenario.outputContains ?? []).allSatisfy { text.contains($0) }
-            && (scenario.outputOmits ?? []).allSatisfy { !text.contains($0) }
+        do {
+          let many = FileScriptLoop.combines(request)
+          let verified = try await FileScriptLoop.prepare(instruction: request, many: many) { feedback in
+            let draft = try await writer.pythonSource(request, many: many, feedback: feedback)
+            return await recorder.record(draft)
+          }
+          let script = verified.script
+          row["script"] = script.code
+          passed = script.format.rawValue == expectedFormat
+          if let source = scenario.source {
+            let bytes = try await script.execute(on: Data(source.utf8))
+            let text = String(decoding: bytes, as: UTF8.self)
+            row["output"] = text
+            passed = passed && (scenario.outputContains ?? []).allSatisfy { text.contains($0) }
+              && (scenario.outputOmits ?? []).allSatisfy { !text.contains($0) }
+          }
+        } catch {
+          row["error"] = error.localizedDescription
+          row["lastDraft"] = await recorder.lastDraft
+          passed = false
         }
       } else if passed, let source = scenario.source {
         let output = try await writer.rewrite(source, instruction: request)

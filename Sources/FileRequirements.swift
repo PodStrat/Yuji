@@ -41,7 +41,7 @@ struct FileRequirements: Sendable {
   private static let edge = try! NSRegularExpression(
     pattern: #"(?i)(最长边|长边|最大边|宽度?|高度?|long(?:est)?\s*edge|width|height)\s*(?:调整|缩小|限制|设|不超过|最多|最大|至多|小于等于|上限|到|至|在|为|=|:|：|\s){0,12}(\d+)\s*(?:像素|px)?"#)
   private static let sourceWords = #"输入|原始|原图|源图|源文件|原文件|读入|读取|input|source|original|from"#
-  private static let outputWords = #"合并成|合并为|拼成|拼接成|合成|整合成|汇总成|输出|另存|导出|写入|保存为|换成|换为|转为|转成|转换为|转换成|转到|转|改为|改成|压缩(?:为|到|至|成|成了)|压成|压到|压至|缩小到|缩放到|调整到|提取到|限制在|目标|生成|output|export|save as|convert to|into|\bto\b|→|->"#
+  private static let outputWords = #"合并成|合并为|拼成|拼接成|合成|整合成|汇总成|输出|另存|导出|写入|保存为|换成|换为|转为|转成|转换为|转换成|转到|转|改为|改成|修改为|修改成|压缩(?:为|到|至|成|成了)|压成|压到|压至|缩小到|缩放到|调整到|提取到|限制在|目标|生成|output|export|save as|convert to|into|\bto\b|→|->"#
 
   init(_ instruction: String) throws {
     guard instruction.utf8.count <= 6000 else { throw VoiceError("要求过长，请精简文件处理指令") }

@@ -27,7 +27,7 @@ enum TextResultAudit {
       }
       let target = isUpper ? "大写" : "小写"
       guard expected.utf8.elementsEqual(normalized(output).utf8) else {
-        throw FileAuditFailure("结果与原文转为\(target)后的内容不符")
+        throw FileAuditFailure("结果与原文转为\(target)后的内容不符", dimension: "文本内容")
       }
       return ["全文转\(target)"]
     }
@@ -71,7 +71,7 @@ enum TextResultAudit {
     // Lists may use commas when the instruction does not specify lines.
     let commaList = dedup && !removeBlank && !matches(request, #"行|\blines\b"#) && !text.contains(",")
     guard actual == joined || actual == joined + "\n" || (commaList && actual == expected.joined(separator: ",")) else {
-      throw FileAuditFailure(dedup ? "去重结果与原文逐行核对不符" : "去空行后仍有空行或其他内容被改动")
+      throw FileAuditFailure(dedup ? "去重结果与原文逐行核对不符" : "去空行后仍有空行或其他内容被改动", dimension: "文本内容")
     }
     var checks: [String] = []
     if dedup { checks.append(ignoreCase ? "忽略大小写去重" : "按行去重") }
@@ -91,7 +91,7 @@ enum TextResultAudit {
     let noTrailingBreak = matches(request, noEnd)
     let separators = (singleBreak ? ["\n"] : ["", "\n", "\n\n", "|", " ", ",", "\n---\n"]).map { Data($0.utf8) }
     let result = Data(normalized(output).utf8)
-    let failure = FileAuditFailure("合并结果未按顺序保留每份原文或分隔方式不符")
+    let failure = FileAuditFailure("合并结果未按顺序保留每份原文或分隔方式不符", dimension: "文本内容")
     var offsets: Set<Int> = [0]
     for (index, input) in inputs.enumerated() {
       try Task.checkCancellation()

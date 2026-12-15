@@ -1006,16 +1006,68 @@ private final class WriterSystemPrefixes: @unchecked Sendable {
   }
 }
 
+struct WriterModelProfile: Sendable {
+  let maxContextTokens: Int
+  let scriptMaxTokens: Int
+  let singlePassPromptTokenLimit: Int
+  let sectionPromptTokenLimit: Int
+  let supportsThinking: Bool
+  let thinkingOnRepair: Bool
+
+  static let standard = WriterModelProfile(
+    maxContextTokens: 8192,
+    scriptMaxTokens: 2400,
+    singlePassPromptTokenLimit: 6144,
+    sectionPromptTokenLimit: 4096,
+    supportsThinking: false,
+    thinkingOnRepair: false
+  )
+
+  static func detect(in directory: URL) -> WriterModelProfile {
+    let configURL = directory.appendingPathComponent("config.json")
+    let data = try? Data(contentsOf: configURL)
+    let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    let textConfig = json?["text_config"] as? [String: Any]
+    let contextLength = (textConfig?["max_position_embeddings"] as? Int)
+      ?? (json?["max_position_embeddings"] as? Int)
+      ?? 8192
+    let modelBytes = ModelLibrary.installedBytes(in: directory)
+    // Scale generation and prompt budgets automatically when a larger local model (>12B / ~7.5 GB) is active.
+    let largeModel = modelBytes >= 7_500_000_000
+    let maxContext = max(8192, min(65536, contextLength))
+    let scriptTokens = largeModel ? 4096 : 2400
+    let singlePassLimit = largeModel ? min(12288, maxContext / 2) : 6144
+    let sectionLimit = largeModel ? min(8192, maxContext / 3) : 4096
+    return WriterModelProfile(
+      maxContextTokens: maxContext,
+      scriptMaxTokens: scriptTokens,
+      singlePassPromptTokenLimit: singlePassLimit,
+      sectionPromptTokenLimit: sectionLimit,
+      supportsThinking: largeModel,
+      thinkingOnRepair: false
+    )
+  }
+}
+
 actor Writer {
   private var fixedSystemPrefixes = WriterSystemPrefixes()
   private let evaluationDirectory: URL?
   private var loadedDirectory: URL?
   private var loaded: ModelContainer?
+  private var loadedProfile: WriterModelProfile = .standard
   private var loadedMTP: MTPDrafterContainer?
   private var loadedMTPDirectory: URL?
   private static var registeredMTP = false
   init(evaluationDirectory: URL? = nil) { self.evaluationDirectory = evaluationDirectory }
   private var warmedDirectory: URL?
+
+  private func activeProfile() -> WriterModelProfile {
+    let directory = evaluationDirectory ?? ModelLibrary.directory(.writer)
+    if loadedDirectory == directory { return loadedProfile }
+    let detected = WriterModelProfile.detect(in: directory)
+    loadedProfile = detected
+    return detected
+  }
   private func container() async throws -> ModelContainer {
     let directory = evaluationDirectory ?? ModelLibrary.directory(.writer)
     if loadedDirectory == directory, let loaded { return loaded }
@@ -1054,6 +1106,7 @@ actor Writer {
     fixedSystemPrefixes = WriterSystemPrefixes()
     loadedDirectory = directory
     loaded = model
+    loadedProfile = WriterModelProfile.detect(in: directory)
     loadedMTP = mtpContainer
     loadedMTPDirectory = mtpDir
     return model
@@ -1121,14 +1174,14 @@ actor Writer {
 
   private func complete(
     _ text: String, _ instructions: String, maxTokens: Int? = nil, fixedSystemPrompt: Bool = false,
-    promptTokenLimit: Int? = nil, draftSourceText: String? = nil
+    promptTokenLimit: Int? = nil, draftSourceText: String? = nil, temperature: Float = 0
   ) async throws -> String {
     try await MLXExecutor.shared.run {
       let model = try await self.container()
       let stepSize = MemoryProfile.shared.physicalBytes > 16 * 1024 * 1024 * 1024 ? 2048 : 512
       let parameters = GenerateParameters(
         maxTokens: maxTokens ?? min(8192, max(512, text.utf8.count * 2)),
-        temperature: 0,
+        temperature: temperature,
         prefill: PrefillParameters(stepSize: stepSize))
       let store = await self.fixedSystemPrefixes
       let response: String
@@ -1186,6 +1239,7 @@ actor Writer {
       不用合并逐个转成 PNG → 1
       把这些图合并成长图 → 1
       把名单整理成表格 → 1
+      把图片缩小或合成长图 → 1
       先不处理了 → 0
       明天去看电影 → 0
       """, maxTokens: 4, fixedSystemPrompt: true)
@@ -1229,7 +1283,9 @@ actor Writer {
     }.script
   }
 
-  func pythonSource(_ instruction: String, many: Bool, inputTypes: String = "", feedback: String) async throws -> String {
+  func pythonSource(_ instruction: String, many: Bool, inputTypes: String = "", inputProfile: String = "",
+    feedback: String
+  ) async throws -> String {
     let requirements = try FileRequirements(instruction)
     let limit = requirements.byteLimit
     let isText = inputTypes.components(separatedBy: ", ").contains { ["txt", "csv", "md", "json"].contains($0) }
@@ -1241,8 +1297,8 @@ actor Writer {
       # output: \(output)
       from yuji_progress import progress\(isText ? ", track" : "")
 
-      Replace EXT if present with jpg, png, webp, txt, md, csv or json. Then other imports and def process(data):
-      Input data is bytes. Return bytes. Never invoke process yourself. Use standard library, Pillow and yuji_progress.
+      Replace EXT if present with jpg, png, webp, txt, md, csv or json. Then imports and def process(data):
+      Input data is bytes. Return bytes. Never invoke process yourself. Use standard library, Pillow, yuji_ops and yuji_progress.
       Do not print, open paths, use network or subprocesses, install packages, or catch exceptions.
       Never define your own progress function. No timers or artificial loops. If impossible return only UNSUPPORTED.
       """
@@ -1256,16 +1312,17 @@ actor Writer {
         def process_many(files):
         files is an ordered list of bytes objects, one per selected file. Combine all files into ONE output.
         Iterate with for data in track(files): to report progress automatically. Use no filenames, file IO,
-        network, packages outside standard library and Pillow, print or exception handling. Return bytes.
-        For text decode each data.decode('utf-8-sig') and encode the combined result as UTF-8.
-        For CSV use csv.reader(io.StringIO(...)) and csv.writer(io.StringIO()) with a single header.
-        For images use ImageOps.exif_transpose(Image.open(io.BytesIO(data))) and save into io.BytesIO().
+        network, packages outside standard library, Pillow and yuji_ops, print or exception handling. Return bytes.
+        For text decode with yuji_ops.decode_text(data) (or data.decode('utf-8-sig')) and encode UTF-8.
+        For CSV use yuji_ops.read_csv(data) / yuji_ops.write_csv(rows) or csv.reader/writer with a single header.
+        For images you may use from yuji_ops import open_image, flatten_image, resize_image, save_image, stack_images or PIL directly.
         If impossible return only UNSUPPORTED.
         """
     } else if isText {
       prompt += """
 
-        For line tasks use rows = data.decode('utf-8-sig').splitlines() then for row in track(rows):
+        You may use from yuji_ops import decode_text, read_csv, write_csv for UTF-8/BOM/GB18030 text and CSV, or standard library directly.
+        For line tasks use rows = decode_text(data).splitlines() then for row in track(rows):
         track(rows) automatically reports every input row. Do not filter rows before track.
         For case-insensitive matching, compare row.casefold() keys and keep the original row.
         Only strip surrounding whitespace before comparison and output if requested.
@@ -1278,11 +1335,12 @@ actor Writer {
         let skip = instruction.range(of: #"(?i)空白?行|blank lines"#, options: .regularExpression) != nil
         prompt += """
 
-          For line deduplication, preserve the first spelling and original order like this:
+          For line deduplication, preserve the first spelling and original order:
+          from yuji_ops import decode_text
           def process(data):
               seen = set()
               result = []
-              for row in track(data.decode("utf-8-sig").splitlines()):
+              for row in track(decode_text(data).splitlines()):
                   value = \(trim ? "row.strip()" : "row")
                   key = \(fold ? "value.casefold()" : "value")
                   if \(skip ? "value.strip() and " : "")key not in seen:
@@ -1295,45 +1353,33 @@ actor Writer {
       if requirements.format == .csv {
         prompt += """
 
-          For CSV output adapt this example to the requested columns, filters and headers.
-          import csv, io
+          For CSV output adapt this example to the requested columns, filters and headers:
+          from yuji_ops import decode_text, write_csv
           def process(data):
-              rows = data.decode("utf-8-sig").splitlines()
-              buf = io.StringIO(newline="")
-              writer = csv.writer(buf)
-              writer.writerow(["value"])
-              for row in track(rows):
-                  if row.strip():
-                      writer.writerow([row])
-              return buf.getvalue().encode("utf-8")
+              rows = [[row] for row in track(decode_text(data).splitlines()) if row.strip()]
+              return write_csv([["value"]] + rows)
           """
       }
     } else {
+      let bg = requirements.whiteBackground ? "white" : "the user-specified background color"
+      let formatArg = requirements.format == .png ? "PNG" : (requirements.format == .webp ? "WEBP" : "JPEG")
       prompt += """
 
-        For images use ImageOps.exif_transpose(Image.open(io.BytesIO(data))). For JPEG composite
-        transparency over \(requirements.whiteBackground ? "white" : "the user-specified background color") and convert to RGB. Save with format="JPEG".
+        You may use composable helpers from yuji_ops (or combine freely with PIL Image/ImageOps/ImageDraw/ImageFilter/ImageEnhance):
+        - open_image(data) -> PIL.Image (applies EXIF orientation)
+        - flatten_image(img, background="\(bg)") -> RGB Image (handles RGBA/LA/P/CMYK/16-bit)
+        - resize_image(img, max_edge=None, width=None, height=None, keep_aspect=True, allow_enlarge=False) -> Image
+        - save_image(img, fmt="\(formatArg)", background="\(bg)", max_bytes=None, keep_dimensions=False, report_progress=False) -> bytes
+        For raw Pillow saves: JPEG format name is "JPEG" (never "JPG") and requires RGB (flatten alpha/palette first).
         """
       if let limit, requirements.format == .jpg || requirements.format == nil {
-        let rounds = requirements.keepDimensions ? 1 : 16
         prompt += """
 
-          For size-limited JPEG, apply requested image operations, then use this loop with img:
-          for r in range(\(rounds)):
-              for i, quality in enumerate(range(92, 41, -10), 1):
-                  buf = io.BytesIO()
-                  img.save(buf, format="JPEG", quality=quality)
-                  result = buf.getvalue()
-                  progress(r * 6 + i, \(rounds * 6))
-                  if len(result) < \(limit):
-                      return result
+          For size-limited output, apply requested operations first, then call:
+          return save_image(img, "\(formatArg)", background="\(bg)", max_bytes=\(limit), keep_dimensions=\(requirements.keepDimensions ? "True" : "False"), report_progress=True)
           """
-        if rounds > 1 {
-          prompt += "\n    img = img.resize((max(1, img.width * 3 // 4), max(1, img.height * 3 // 4)), Image.Resampling.LANCZOS)"
-        }
-        prompt += "\nraise ValueError()"
       } else {
-        prompt += "\nCall progress(1, 3) after decoding, progress(2, 3) after transforming and progress(3, 3) after encoding."
+        prompt += "\nCall progress(1, 3) after decoding, progress(2, 3) after transforming and progress(3, 3) after encoding (or use progress(1, 1) before returning)."
       }
     }
     // Advertise only the bundled API and the fixed catalog. The host resolves imports.
@@ -1364,24 +1410,11 @@ actor Writer {
       } else if pdf && many && (requirements.format == nil || requirements.format == .pdf) {
         target = "pdf"
         examples = """
-          Use this working merge implementation and adapt only as required. Preserve every page in order.
-          import io
-          from PIL import Image, ImageOps
-          from pypdf import PdfWriter
+          Use yuji_ops.merge_pdfs or pypdf.PdfWriter to preserve every page in order:
+          from yuji_ops import merge_pdfs
           def process_many(files):
-              writer = PdfWriter()
-              for data in track(files):
-                  if data.startswith(b'%PDF-'):
-                      writer.append(io.BytesIO(data))
-                  else:
-                      image = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert('RGB')
-                      page = io.BytesIO()
-                      image.save(page, format='PDF')
-                      page.seek(0)
-                      writer.append(page)
-              out = io.BytesIO()
-              writer.write(out)
-              return out.getvalue()
+              items = [data for data in track(files)]
+              return merge_pdfs(items)
           """
       } else if !many && requirements.inputFormat == "pdf" && requirements.format == .txt {
         target = "txt"
@@ -1400,18 +1433,15 @@ actor Writer {
       } else if pdf {
         target = requirements.format?.rawValue ?? "pdf"
         examples = """
-          For PDFs use from pypdf import PdfReader, PdfWriter and import io. Read with PdfReader(io.BytesIO(data)).
-          For text extraction use page.extract_text() or '' for each page, then encode as UTF-8.
-          For merging, start a single PdfWriter, iterate for data in track(files): and writer.append(io.BytesIO(data)).
-          For image input, use Pillow ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert('RGB')
-          and save each image to a fresh BytesIO using format="PDF". Append each PDF to the same writer.
-          When inputs may include both images and PDFs, select the correct logic using data.startswith(b'%PDF-').
+          For PDFs use from pypdf import PdfReader, PdfWriter and import io (or from yuji_ops import merge_pdfs, open_image, flatten_image).
+          Read with PdfReader(io.BytesIO(data)). For text extraction use page.extract_text() or '' per page, then encode as UTF-8.
+          For merging PDFs/images, iterate with track(files) and append PDFs or RGB image PDF pages in order.
           Write final PDF with writer.write(out) into a fresh io.BytesIO() and return out.getvalue().
           """
       } else {
         target = requirements.format?.rawValue ?? "txt"
         examples = """
-          The offline charset_normalizer package is installed. Use this pattern for UTF-8 conversion:
+          The offline charset_normalizer package and yuji_ops.decode_text are installed. Use this pattern for UTF-8 conversion:
           from charset_normalizer import from_bytes
           def process(data):
               match = from_bytes(data).best()
@@ -1440,52 +1470,46 @@ actor Writer {
       of: #"(?i)(?:^|[，,。；;\n])\s*(?:输入(?:图片|文件)?|原图|原文件|源文件)\s*(?:大小)?(?:可能|一般|通常|大约|约)?(?:超过|大于|为|有|是)?\s*\d+(?:\.\d+)?\s*(?:[km]i?b|兆|千字节)\s*(?=[，,。；;\n]|$)"#,
       with: "", options: .regularExpression)
     if let limit { request += "\nUse the exact integer literal \(limit) as the byte limit. No unit conversion." }
-    if !inputTypes.isEmpty {
+    if !inputProfile.isEmpty {
+      request += "\n" + inputProfile
+    } else if !inputTypes.isEmpty {
       request += "\nSelected input formats: \(inputTypes). Never assume access to paths."
     }
     if isText && !many && !pdf && !qr && !encoding && office == nil {
-      request += "\nInput is bytes. First decode data.decode('utf-8-sig') before any string processing. " +
+      request += "\nInput is bytes. First decode using decode_text(data) or data.decode('utf-8-sig') before string processing. " +
         "Work only with str objects. Return the final string encoded as UTF-8 bytes."
     }
     if requirements.keepDimensions { request += "\nKeep original dimensions. Only adjust quality. Raise ValueError if impossible." }
     if let width = requirements.width { request += "\n\(requirements.widthIsMaximum ? "Maximum" : "Required") width: \(width) pixels." }
     if let height = requirements.height { request += "\n\(requirements.heightIsMaximum ? "Maximum" : "Required") height: \(height) pixels." }
     if let edge = requirements.maxEdge {
-      request += "\nBefore encoding use img.thumbnail((\(edge), \(edge)), Image.Resampling.LANCZOS). Never enlarge smaller images."
+      request += "\nBefore encoding assign img = resize_image(img, max_edge=\(edge)) (or img.thumbnail((\(edge), \(edge)), Image.Resampling.LANCZOS)). Never enlarge smaller images."
     }
     if many && requirements.verticalStack && !pdf && office == nil {
       let type = requirements.format ?? .png
       let encoder = type == .jpg ? "JPEG" : type.rawValue.uppercased()
       prompt = """
-        Return ONLY a complete Python 3.13 program. Follow this working in-memory layout.
+        Return ONLY raw Python 3.13 source (no markdown code fences). First line MUST be # output: \(type.rawValue).
+        files is list[bytes] — open each element data with open_image(data), never pass files itself to open_image.
         Stack ALL images in order, full size, centered on white. Never resize or crop. No file paths.
         # output: \(type.rawValue)
         from yuji_progress import track
-        from PIL import Image, ImageOps
-        import io
+        from yuji_ops import open_image, stack_images, save_image
         def process_many(files):
-            images = [ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGBA") for data in track(files)]
-            width = max(im.width for im in images)
-            result = Image.new("RGB", (width, sum(im.height for im in images)), "white")
-            y = 0
-            for im in images:
-                result.paste(im, ((width - im.width) // 2, y), im)
-                y += im.height
-            out = io.BytesIO()
-            result.save(out, format="\(encoder)")
-            return out.getvalue()
+            images = [open_image(data) for data in track(files)]
+            return save_image(stack_images(images, direction="vertical", background="white"), "\(encoder)")
         """
     }
-    if many && !pdf && !qr && !encoding && office == nil {
+    if many && !pdf && !qr && !encoding && office == nil && !requirements.verticalStack {
       prompt += """
 
         yuji_progress is NOT tqdm. Use only track(items) with ONE positional argument, or progress(done, total)
         with TWO positive integers. No description, desc, label, or other options. Import each helper you use.
-        Always import io before using io.BytesIO and import ImageOps from PIL before using ImageOps.
         Do not catch broad exceptions. Return the full program starting with # output: and a supported extension.
         """
     }
-    return try await complete(request + feedback, prompt, maxTokens: 2400)
+    return try await complete(request + feedback, prompt, maxTokens: activeProfile().scriptMaxTokens,
+                              temperature: feedback.isEmpty ? 0 : 0.35)
   }
 
   func draft(_ raw: Transcript, mode: VoiceMode, hints: String) async throws -> String {
@@ -1713,7 +1737,8 @@ actor Writer {
   private func rewriteOnce(_ source: String, instruction: String, section: Bool, neighbors: LongRewrite.Window? = nil) async throws -> String {
     // Bound each MLX invocation, not the combined output. Gate on the actual
     // prompt including user intent, formatting, and structural tokens.
-    let promptTokenLimit = section ? 4096 : 6144
+    let profile = activeProfile()
+    let promptTokenLimit = section ? profile.sectionPromptTokenLimit : profile.singlePassPromptTokenLimit
     let range = NSRange(instruction.startIndex..., in: instruction)
     guard !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return source }
     let encoder = JSONEncoder()

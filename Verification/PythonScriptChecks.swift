@@ -338,5 +338,112 @@ struct VoiceError: LocalizedError {
     let unchanged = try Data(contentsOf: input)
     precondition(before == after && bytes == unchanged)
     print("PASS invalid code, unsafe extensions, output validation, size limits, cancellation and original integrity")
+
+    // Verify yuji_ops primitives, ImageModeError (exit 89), and privacy-safe InputProfile.
+    let opsScript = try PythonScript("""
+      # output: jpg
+      from yuji_ops import open_image, resize_image, save_image, decode_text, read_csv, write_csv, stack_images
+      def process(data):
+          assert decode_text(b'\\xef\\xbb\\xbfhello') == 'hello'
+          assert decode_text('中文测试'.encode('gb18030')) == '中文测试'
+          rows = read_csv(b'a,b\\n1,2\\n')
+          assert write_csv(rows) == b'a,b\\r\\n1,2\\r\\n'
+          img = open_image(data)
+          small = resize_image(img, max_edge=36)
+          stacked = stack_images([small, small], direction='vertical')
+          assert stacked.width == small.width and stacked.height == small.height * 2
+          return save_image(small, 'JPG', max_bytes=12000, report_progress=True)
+      """, instruction: "将图片缩放到长边 36 像素并转成 JPG，小于 12 KB")
+    let repairedOps = try await opsScript.repairingDraft()
+    try await repairedOps.preflight(requireProgress: true)
+    let palette = try PythonScript.testPalettePNG(width: 48)
+    let opsJpeg = try await repairedOps.execute(on: palette, requireProgress: true)
+    let opsInfo = try ImageInfo(opsJpeg)
+    precondition(opsInfo?.type == UTType.jpeg.identifier && max(opsInfo?.width ?? 0, opsInfo?.height ?? 0) <= 36 && opsJpeg.count < 12000)
+
+    let mergePdfScript = try PythonScript("""
+      # output: pdf
+      from yuji_progress import track
+      from yuji_ops import merge_pdfs
+      def process_many(files):
+          return merge_pdfs([data for data in track(files)])
+      """, instruction: "合并 PDF")
+    let mergedPdf = try await mergePdfScript.execute(on: validPDF, requireProgress: true, additionalCount: 1, load: { _, _ in palette })
+    precondition(mergedPdf.starts(with: "%PDF-".utf8))
+
+    let xlsxScript = try PythonScript("""
+      # output: xlsx
+      from yuji_progress import progress
+      from yuji_ops import write_xlsx
+      def process(data):
+          progress(1, 1)
+          return write_xlsx([['name', 'value'], ['Yuji', 1]])
+      """, instruction: "导出 Excel")
+    let xlsxData = try await xlsxScript.execute(on: Data("ignored".utf8), requireProgress: true)
+    try await OfficeDocument.validate(xlsxData, as: .xlsx)
+
+    let naiveJpg = try PythonScript("""
+      # output: jpg
+      import io
+      from PIL import Image
+      from yuji_progress import progress
+      def process(data):
+          out = io.BytesIO()
+          Image.open(io.BytesIO(data)).save(out, 'JPEG')
+          progress(1, 1)
+          return out.getvalue()
+      """, instruction: "")
+    do {
+      _ = try await naiveJpg.execute(on: palette)
+      fatalError("Naive Pillow JPEG save unexpectedly accepted Palette P image")
+    } catch let diagnostic as ScriptDiagnostic {
+      precondition(diagnostic.kind == "ImageModeError")
+      precondition(!diagnostic.feedback(source: naiveJpg.code).contains("confidential"))
+    }
+
+    let profileDir = dir.appendingPathComponent("profile-secret-name", isDirectory: true)
+    try fm.createDirectory(at: profileDir, withIntermediateDirectories: false)
+    let p0 = profileDir.appendingPathComponent("secret-alpha.png")
+    let p1 = profileDir.appendingPathComponent("secret-palette.png")
+    let p2 = profileDir.appendingPathComponent("secret-rotated.jpg")
+    try PythonScript.testImage(width: 120, type: .png, alpha: true).write(to: p0)
+    try palette.write(to: p1)
+    try PythonScript.testImage(width: 90, type: .jpeg, orientation: 6).write(to: p2)
+    let inspected = await InputProfile.inspect([TaskFile(path: p0.path), TaskFile(path: p1.path), TaskFile(path: p2.path)])
+    precondition(inspected.fileCount == 3 && inspected.imageCount == 3)
+    precondition(inspected.hasAlpha && inspected.hasExifRotation)
+    precondition(inspected.extensions == ["jpg", "png"])
+    let summary = inspected.promptSummary
+    precondition(summary.contains("3 files") && summary.contains("has alpha") && summary.contains("has EXIF rotation"))
+    precondition(!summary.contains("secret-alpha") && !summary.contains("profile-secret-name"))
+
+    let fencedLongImage = """
+      ```python
+      from yuji_progress import track
+      from yuji_ops import open_image, stack_images, save_image
+      def process_many(files):
+          return save_image(stack_images([open_image(data) for data in track(files)], direction="vertical"), "PNG")
+      ```
+      """
+    let recoveredLong = try PythonScript(fencedLongImage, instruction: "把这三个文件给合并，成为一个长图。")
+    precondition(recoveredLong.format == .png && recoveredLong.code.hasPrefix("# output: png\n"))
+
+    let fencedJpg = """
+      ```python
+      from yuji_ops import open_image, save_image
+      def process(data):
+          return save_image(open_image(data), "JPEG")
+      ```
+      """
+    let recoveredJpg = try PythonScript(fencedJpg, instruction: "把图片转为 JPG")
+    precondition(recoveredJpg.format == .jpg && recoveredJpg.code.hasPrefix("# output: jpg\n"))
+
+    precondition((try? PythonScript(fencedJpg, instruction: "")) == nil)
+    for badHeader in ["# output: ../file\ndef process(data):\n    return data",
+                      "# output: py\ndef process(data):\n    return data"] {
+      precondition((try? PythonScript(badHeader, instruction: "把图片转为 JPG")) == nil)
+    }
+    precondition((try? PythonScript("# output: txt\ndef process(data):\n    return data", instruction: "转为 JPG")) == nil)
+    print("PASS yuji_ops primitives, ImageModeError diagnostic, privacy-safe InputProfile, and header recovery")
   }
 }

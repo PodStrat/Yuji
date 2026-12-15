@@ -55,7 +55,7 @@ struct VoiceError: LocalizedError {
           progress(1, 1)
           return result
       """
-    let single = Generator([upper])
+    let single = Generator([upper, upper])
     var names: [String] = []
     var events: [TaskFile.Stage] = []
     let batch = await FileBatch.run(files: [first, bad, last], instruction: instruction,
@@ -64,7 +64,8 @@ struct VoiceError: LocalizedError {
         precondition(index == names.count + 1 && total == 3)
         names.append(name)
       }, progress: { events.append($0) })
-    precondition(single.feedback == [""] && names == ["甲.txt", "乙.txt", "丙.txt"])
+    precondition(single.feedback.count == 2 && single.feedback[0].isEmpty && single.feedback[1].contains("UnicodeError"))
+    precondition(names == ["甲.txt", "乙.txt", "丙.txt"])
     precondition(!batch.successful && batch.stopped == nil && batch.failures.count == 1)
     precondition(batch.failures[0].contains("乙.txt") && batch.historySummary.contains("乙.txt"))
     let completed: [TaskFile.Stage] = [.copying, .processing, .reported(1), .auditing, .saving]
@@ -73,7 +74,7 @@ struct VoiceError: LocalizedError {
     precondition(texts == ["!ALPHA-431", "中文 BETA"] && batch.outputs[0].url.lastPathComponent == "甲 - 处理后 2.txt")
     let afterBatch = try snapshot()
     precondition(afterBatch.count == originals.count + 2 && originals.allSatisfy { afterBatch[$0.key] == $0.value })
-    print("PASS one generation, per-file progress, incompatible input skipped and collisions preserved")
+    print("PASS one generation, per-file progress, incompatible input quarantined and collisions preserved")
 
     let next = Generator([upper])
     let repeatedTask = await FileBatch.run(files: [first], instruction: instruction, generate: { await next.next($0) })
@@ -248,5 +249,92 @@ struct VoiceError: LocalizedError {
     let final = try snapshot()
     precondition(stopped.outputs.isEmpty && final == beforeFailures)
     print("PASS stalled script stopped the entire batch without publishing or modifying inputs")
+
+    // Unrepairable corrupt image (exit 75) must not waste LLM repair calls.
+    let imgDir = fm.temporaryDirectory.appendingPathComponent("Yuji-ImgBatch-\(UUID())", isDirectory: true)
+    try fm.createDirectory(at: imgDir, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: imgDir) }
+    let img0URL = imgDir.appendingPathComponent("0-rgb.jpg")
+    let img1CorruptURL = imgDir.appendingPathComponent("1-corrupt.jpg")
+    let img2PaletteURL = imgDir.appendingPathComponent("2-palette.png")
+    let img3AlphaURL = imgDir.appendingPathComponent("3-alpha.png")
+    try PythonScript.testImage(width: 60, type: .jpeg).write(to: img0URL)
+    try Data("not-an-image".utf8).write(to: img1CorruptURL)
+    try PythonScript.testPalettePNG(width: 60).write(to: img2PaletteURL)
+    try PythonScript.testImage(width: 60, type: .png, alpha: true).write(to: img3AlphaURL)
+    let img0 = TaskFile(path: img0URL.path)
+    let img1Corrupt = TaskFile(path: img1CorruptURL.path)
+    _ = TaskFile(path: img2PaletteURL.path)
+    let img3Alpha = TaskFile(path: img3AlphaURL.path)
+
+    let robustJpg = """
+      # output: jpg
+      from yuji_progress import progress
+      from yuji_ops import open_image, save_image
+      def process(data):
+          res = save_image(open_image(data), 'JPEG')
+          progress(1, 1)
+          return res
+      """
+    let unrepairableGen = Generator([robustJpg])
+    let corruptBatch = await FileBatch.run(files: [img0, img1Corrupt, img3Alpha],
+      instruction: "把这三张图都改成 JPG 格式的", generate: { await unrepairableGen.next($0) })
+    precondition(unrepairableGen.feedback.count == 1)
+    precondition(corruptBatch.outputs.count == 2 && corruptBatch.failures.count == 1)
+
+    // Batch File #1 real-input audit repair -> all 3 files succeed.
+    let batchFirstAuditGen = Generator([wrong, upper])
+    let batchFirstFixed = await FileBatch.run(files: [first, last, third],
+      instruction: instruction, generate: { await batchFirstAuditGen.next($0) })
+    precondition(batchFirstAuditGen.feedback.count == 2 && batchFirstAuditGen.feedback[1].contains("结果审计未通过"))
+    precondition(batchFirstFixed.successful && batchFirstFixed.repairedAudit && batchFirstFixed.outputs.count == 3)
+
+    // Heterogeneous 3-image mid-batch self-healing:
+    // File 0 (RGB JPEG) passes naive script; File 1 (Palette PNG) fails with ImageModeError -> repaired mid-batch -> File 2 (RGBA PNG) also succeeds.
+    let naiveJpg = """
+      # output: jpg
+      import io
+      from PIL import Image
+      from yuji_progress import progress
+      def process(data):
+          out = io.BytesIO()
+          Image.open(io.BytesIO(data)).save(out, 'JPEG')
+          progress(1, 1)
+          return out.getvalue()
+      """
+    // Bypass preflight rejection only? Note: preflight now catches Palette PNG too!
+    // Test mid-batch repair by using a script that passes preflight (handles small RGB/RGBA/Palette up to 64px, fails on >64px or non-palette check), OR simulate a runtime ImageModeError on image >64px.
+    let conditionalNaive = """
+      # output: jpg
+      import io
+      from PIL import Image
+      from yuji_progress import progress
+      def process(data):
+          im = Image.open(io.BytesIO(data))
+          if im.width > 64 and im.mode != 'RGB':
+              im.save(io.BytesIO(), 'JPEG')
+          out = io.BytesIO()
+          im.convert('RGB').save(out, 'JPEG')
+          progress(1, 1)
+          return out.getvalue()
+      """
+    let imgLarge0URL = imgDir.appendingPathComponent("b0-rgb.jpg")
+    let imgLarge1URL = imgDir.appendingPathComponent("b1-palette.png")
+    let imgLarge2URL = imgDir.appendingPathComponent("b2-alpha.png")
+    try PythonScript.testImage(width: 96, type: .jpeg).write(to: imgLarge0URL)
+    try PythonScript.testPalettePNG(width: 96).write(to: imgLarge1URL)
+    try PythonScript.testImage(width: 96, type: .png, alpha: true).write(to: imgLarge2URL)
+    let imgLarge0 = TaskFile(path: imgLarge0URL.path)
+    let imgLarge1 = TaskFile(path: imgLarge1URL.path)
+    let imgLarge2 = TaskFile(path: imgLarge2URL.path)
+    let midBatchGen = Generator([conditionalNaive, robustJpg])
+    let healedBatch = await FileBatch.run(files: [imgLarge0, imgLarge1, imgLarge2],
+      instruction: "把这三张图都改成 JPG 格式的", generate: { await midBatchGen.next($0) })
+    precondition(midBatchGen.feedback.count == 2 && midBatchGen.feedback[1].contains("ImageModeError"))
+    precondition(!midBatchGen.feedback[1].contains("b1-palette"))
+    precondition(healedBatch.successful && healedBatch.repairedDraft && healedBatch.repairRounds == 1)
+    precondition(healedBatch.outputs.count == 3 && healedBatch.auditChecks["缩略图比对"] == 3)
+    _ = naiveJpg
+    print("PASS corrupt image skips repair, File #1 batch audit repair, and heterogeneous 3-image mid-batch self-healing")
   }
 }

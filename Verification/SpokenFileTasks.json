@@ -35,6 +35,12 @@
       "expectedAudit": "合并内容和顺序"
     },
     {
+      "request": "把这三张图都改成 JPG 格式的",
+      "finderFile": true,
+      "expected": "file",
+      "testBatchImages": true
+    },
+    {
       "request": "取消这次操作",
       "finderFile": true,
       "expected": "ignore"

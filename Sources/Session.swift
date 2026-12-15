@@ -679,11 +679,12 @@ enum VoicePracticeState: Equatable {
     renderTask = Task {
       let writer = self.writer
       let many = FileScriptLoop.combines(instruction)
-      let inputTypes = FileBatch.inputTypes(files)
+      let profile = await InputProfile.inspect(files)
       let panel = self.filePanel
       let result = await FileBatch.run(files: files, instruction: instruction,
         generate: { feedback in
-          try await writer.pythonSource(instruction, many: many, inputTypes: inputTypes, feedback: feedback)
+          try await writer.pythonSource(instruction, many: many, inputTypes: profile.inputTypes,
+                                        inputProfile: profile.promptSummary, feedback: feedback)
         }, attempt: { [weak panel] round, limit in
           panel?.preparing(id, attempt: round, limit: limit, count: files.count)
         }, begin: { [weak panel] input, index, total in

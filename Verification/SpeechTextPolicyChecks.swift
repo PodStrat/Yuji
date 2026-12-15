@@ -4,13 +4,14 @@ import Foundation
   static func main() {
     let routeCases: [(String, FileVoiceIntent.Route)] = [
       ("不用合并逐个转成 PNG", .operation), ("不用合并，逐个转成 PNG", .operation),
+      ("把三张图都改成 JPG 格式的", .operation), ("把这三张图修改成 PNG", .operation), ("把照片换成 WebP", .operation),
+      ("将图片长边缩小到 800 像素以内，输出小于 90 KB 的 JPG。", .operation), ("把这三个文件给合并，成为一个长图。", .operation),
       ("不要修改尺寸压缩到 150KB", .operation), ("不要修改尺寸，压缩到 150KB", .operation),
       ("把照片压成 JPG，不用翻译文件名", .operation), ("Do not merge, convert to PNG", .operation),
       ("不用合并", .blocked), ("不要压缩照片", .blocked), ("取消操作，逐个转成 PNG", .blocked),
       ("把照片转成 PNG，再翻译内容", .blocked), ("翻成日语", .blocked),
       ("把这些照片剪裁一下", .classify), ("“把这些照片转成 PNG”", .blocked),
       ("不要修改尺寸，删除原件", .blocked), ("他说要把它转成 PNG", .blocked),
-      ("将图片长边缩小到 800 像素以内，输出小于 90 KB 的 JPG。", .operation),
     ]
     for (input, expected) in routeCases {
       precondition(FileVoiceIntent.route(input) == expected, input)

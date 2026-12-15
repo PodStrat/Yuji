@@ -2,10 +2,38 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+struct VerificationCheck: Sendable, Equatable {
+  let dimension: String
+  let passed: Bool
+  let detail: String?
+
+  init(dimension: String, passed: Bool, detail: String? = nil) {
+    self.dimension = dimension
+    self.passed = passed
+    self.detail = detail
+  }
+}
+
+struct VerificationReport: Sendable, Equatable {
+  let checks: [VerificationCheck]
+
+  var passed: Bool { checks.allSatisfy(\.passed) }
+  var passedNames: [String] { checks.filter(\.passed).map(\.dimension) }
+  var failed: [VerificationCheck] { checks.filter { !$0.passed } }
+}
+
 /// Only fixed diagnostic messages may be sent back to the generator. Never include file content.
 struct FileAuditFailure: LocalizedError {
   let reason: String
-  init(_ reason: String) { self.reason = reason }
+  let dimension: String?
+  let retryable: Bool
+
+  init(_ reason: String, dimension: String? = nil, retryable: Bool = true) {
+    self.reason = reason
+    self.dimension = dimension
+    self.retryable = retryable
+  }
+
   var errorDescription: String? { "结果审计未通过，" + reason }
 }
 
@@ -50,7 +78,7 @@ enum FileResultAudit {
       return []
     }
     guard let instruction else { return [] }
-    guard !trimmed.isEmpty else { throw FileAuditFailure("结果只有空白字符，未保存") }
+    guard !trimmed.isEmpty else { throw FileAuditFailure("结果只有空白字符，未保存", dimension: "文本内容") }
     if format == .csv {
       // Reparse in a fresh process. The generator can change Python modules in its own interpreter.
       _ = try await PythonSandbox.run("def process(data): return data", input: data, csv: true)

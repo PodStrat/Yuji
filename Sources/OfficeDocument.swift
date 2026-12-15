@@ -56,7 +56,7 @@ enum OfficeDocument {
 
   static func validate(_ data: Data, as format: PythonScript.Format, instruction: String,
                        input: Data?) async throws -> [String] {
-    let invalid = FileAuditFailure("未生成可读取的无宏 \(format.rawValue.uppercased()) 文档")
+    let invalid = FileAuditFailure("未生成可读取的无宏 \(format.rawValue.uppercased()) 文档", dimension: "格式与解码")
     guard isOffice(format), data.starts(with: [0x50, 0x4b, 3, 4]) else { throw invalid }
     let request = instruction.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
     let wantsBlank = request.range(of: #"(?:生成|新建|创建|制作|输出|导出|做)(?:一个|一份)?(?:空白|空的|空模板)|(?:空白|空的)(?:工作簿|表格|文档|模板|演示文稿|幻灯片)|\b(?:blank|empty) (?:\w+ )?(?:template|document|workbook|presentation|slides?)\b"#, options: .regularExpression) != nil
@@ -198,9 +198,9 @@ enum OfficeDocument {
     switch String(decoding: result, as: UTF8.self) {
     case "OK": return ["文档非空"]
     case "csv": return ["文档非空", "CSV 非空行的内容与顺序"]
-    case "changed": throw FileAuditFailure("表格与原 CSV 不一致，请按原顺序保留每行、每个字段及表头")
+    case "changed": throw FileAuditFailure("表格与原 CSV 不一致，请按原顺序保留每行、每个字段及表头", dimension: "表格内容")
     case "empty" where wantsBlank: return []
-    case "empty": throw FileAuditFailure("\(format.rawValue.uppercased()) 文档没有实际内容")
+    case "empty": throw FileAuditFailure("\(format.rawValue.uppercased()) 文档没有实际内容", dimension: "文档非空")
     default: throw invalid
     }
   }
@@ -246,7 +246,7 @@ extension OfficeDocument {
       case "pptx":
         prompt += "\nRead PPTX with pptx.Presentation(io.BytesIO(data)). Iterate slides and shapes where shape.has_text_frame."
       case "csv":
-        prompt += "\nRead CSV with csv.reader(io.StringIO(data.decode('utf-8-sig'), newline='')). Preserve quoted fields."
+        prompt += "\nRead CSV with from yuji_ops import read_csv (rows = read_csv(data)), preserving quoted fields."
       case "json": prompt += "\nParse JSON with json.loads(data.decode('utf-8-sig'))."
       case "pdf": prompt += "\nUse pypdf.PdfReader(io.BytesIO(data)). Read page.extract_text() or ''."
       case "jpg", "jpeg", "png", "webp", "heic", "heif": prompt += "\nPass each image as io.BytesIO(data)."
@@ -256,18 +256,27 @@ extension OfficeDocument {
     }
     switch output {
     case .xlsx:
-      prompt += """
+      if sources == ["csv"] {
+        prompt += """
 
-        Use import xlsxwriter. Write XLSX exactly like this, adapting the rows:
-        out = io.BytesIO()
-        book = xlsxwriter.Workbook(out, {'in_memory': True, 'strings_to_formulas': False, 'strings_to_urls': False})
-        sheet = book.add_worksheet()
-        for i, row in enumerate(rows):
-            sheet.write_row(i, 0, row)
-        book.close()
-        return out.getvalue()
-        Each row must be a list or tuple. For one text cell use [line].
-        """
+          Use from yuji_ops import write_xlsx:
+          return write_xlsx(rows)
+          Each row must be a list or tuple. For one text cell use [line].
+          """
+      } else {
+        prompt += """
+
+          Use from yuji_ops import write_xlsx (return write_xlsx(rows)) or import xlsxwriter directly:
+          out = io.BytesIO()
+          book = xlsxwriter.Workbook(out, {'in_memory': True, 'strings_to_formulas': False, 'strings_to_urls': False})
+          sheet = book.add_worksheet()
+          for i, row in enumerate(rows):
+              sheet.write_row(i, 0, row)
+          book.close()
+          return out.getvalue()
+          Each row must be a list or tuple. For one text cell use [line].
+          """
+      }
     case .docx:
       prompt += "\nUse from docx import Document. Create a Document(), add_paragraph(line) per paragraph, save to out = io.BytesIO(), return out.getvalue()."
     case .pptx:

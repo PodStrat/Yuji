@@ -40,11 +40,52 @@ class _ReportResult(ast.NodeTransformer):
         return finish
 
 
+class _AssignPureImageOps(ast.NodeTransformer):
+    """Assign bare pure image transform calls back to their first variable argument."""
+
+    changed = False
+
+    def __init__(self, shadowed):
+        self.shadowed = shadowed
+
+    def visit_Expr(self, node):
+        call = node.value
+        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and call.func.id in ("resize_image", "flatten_image")
+                and call.func.id not in self.shadowed
+                and call.args and isinstance(call.args[0], ast.Name)):
+            self.changed = True
+            return ast.copy_location(
+                ast.Assign(
+                    targets=[ast.Name(id=call.args[0].id, ctx=ast.Store())],
+                    value=call,
+                ),
+                node,
+            )
+        return node
+
+
+_YUJI_OPS = frozenset((
+    "open_image",
+    "flatten_image",
+    "resize_image",
+    "save_image",
+    "stack_images",
+    "decode_text",
+    "read_csv",
+    "write_csv",
+    "merge_pdfs",
+    "write_xlsx",
+))
+
+
 def repair(source, tree):
     """Called without input files, before executing any generated code."""
     bindings = set()
     used = set()
     progress_imports = set()
+    ops_imports = set()
+    shadowed_image = False
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             for item in node.names:
@@ -54,16 +95,33 @@ def repair(source, tree):
                         and not node.level and not item.asname and item.name in ("progress", "track")):
                     if node in tree.body:
                         progress_imports.add(item.name)
+                elif (isinstance(node, ast.ImportFrom) and node.module == "yuji_ops"
+                        and not node.level and not item.asname and item.name in _YUJI_OPS):
+                    if node in tree.body:
+                        ops_imports.add(item.name)
                 else:
-                    bindings.add(item.asname or item.name.split(".")[0])
+                    bound = item.asname or item.name.split(".")[0]
+                    bindings.add(bound)
+                    if bound == "Image" and not (
+                            isinstance(node, ast.ImportFrom) and node.module == "PIL"
+                            and item.name == "Image" and not item.asname):
+                        shadowed_image = True
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             bindings.add(node.name)
+            if node.name == "Image":
+                shadowed_image = True
         elif isinstance(node, ast.arg):
             bindings.add(node.arg)
+            if node.arg == "Image":
+                shadowed_image = True
         elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             bindings.add(node.id)
+            if node.id == "Image":
+                shadowed_image = True
         elif isinstance(node, ast.ExceptHandler) and node.name:
             bindings.add(node.name)
+            if node.name == "Image":
+                shadowed_image = True
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             used.add(node.value.id)
 
@@ -79,6 +137,28 @@ def repair(source, tree):
                 and node.body[0].value.value in ("UNSUPPORTED", b"UNSUPPORTED")):
             node.body = [ast.Raise()]
             changed = True
+        if (not shadowed_image and isinstance(node, ast.Attribute) and node.attr == "ANTIALIAS"
+                and isinstance(node.value, ast.Name) and node.value.id == "Image"):
+            node.value = ast.Attribute(
+                value=ast.Name(id="Image", ctx=ast.Load()),
+                attr="Resampling",
+                ctx=ast.Load(),
+            )
+            node.attr = "LANCZOS"
+            changed = True
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "save"):
+            if (len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                    and node.args[1].value.strip().upper() == "JPG"):
+                node.args[1] = ast.Constant(value="JPEG")
+                changed = True
+            for kw in node.keywords:
+                if (kw.arg == "format" and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                        and kw.value.value.strip().upper() == "JPG"):
+                    kw.value = ast.Constant(value="JPEG")
+                    changed = True
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
             continue
         name = node.func.id
@@ -96,7 +176,7 @@ def repair(source, tree):
             changed = True
 
     missing = used - bindings
-    imports = ["import " + name for name in sorted(missing & {"io", "csv", "json", "re", "math"})]
+    imports = ["import " + name for name in sorted(missing & {"io", "csv", "json", "re", "math", "yuji_ops"})]
     pillow = sorted(missing & {"Image", "ImageOps", "ImageDraw", "ImageFont", "ImageFilter", "ImageEnhance"})
     if pillow:
         imports.append("from PIL import " + ", ".join(pillow))
@@ -113,6 +193,13 @@ def repair(source, tree):
             changed = True
     for name in sorted((called & {"progress", "track"}) - bindings - progress_imports):
         imports.append("from yuji_progress import " + name)
+    missing_ops = sorted((called & _YUJI_OPS) - bindings - ops_imports)
+    if missing_ops:
+        imports.append("from yuji_ops import " + ", ".join(missing_ops))
+    assign_ops = _AssignPureImageOps(bindings)
+    tree = assign_ops.visit(tree)
+    if assign_ops.changed:
+        changed = True
     if not changed and not imports:
         return source
     # Keep the declared format and any future imports. Reparse and validate this exact program again.

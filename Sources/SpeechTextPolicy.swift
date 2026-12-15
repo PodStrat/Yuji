@@ -94,7 +94,7 @@ enum SpeechTextPolicy {
 enum FileVoiceIntent {
   enum Route: Equatable { case blocked, operation, classify }
 
-  private static let fileAction = #"(?i)(?:转成|转换[为成]|转为|另存为|保存为|输出(?:为)?|导出(?:为)?|压缩(?:图片|照片|到|至)?|压成|合并|拼接|去重|提取|排序|\b(?:convert|export|save as|compress|resize|merge|combine|deduplicate|extract|sort)\b)"#
+  private static let fileAction = #"(?i)(?:转成|转换[为成]|转为|改成|改为|修改[成为]|换成|换为|另存为|保存为|输出(?:为)?|导出(?:为)?|压缩(?:图片|照片|到|至)?|压成|合并|拼接|去重|提取|排序|\b(?:convert|export|save as|compress|resize|merge|combine|deduplicate|extract|sort)\b)"#
   private static let languageAction = #"(?i)翻译|翻成|译成|改写|润色|\b(?:translate|rewrite|paraphrase)\b"#
   // These clauses describe what must stay unchanged, not the main action.
   private static let restriction = #"(?i)(?:不要|不用|无需|不必|别|禁止|不得|不)(?:再)?(?:合并|拼接|(?:改动|更改|修改|调整|改变)(?:图片|照片|图像|原有|原始|原)?(?:的)?(?:大小|尺寸|宽高|分辨率|文件名|名称)|缩放|放大|缩小|(?:翻译|改写|润色)(?:原始|原有|原)?(?:的)?(?:文件名|名称|标题|内容))|\b(?:do not|don't|no)\s+(?:merge|combine|resize|(?:translate|rewrite|rename)(?:\s+(?:the\s+)?(?:file ?names?|titles?|contents?))?)\b"#
@@ -117,7 +117,7 @@ enum FileVoiceIntent {
         options: .regularExpression) == nil else { return .blocked }
 
     // Leave unfamiliar or underspecified actions to the small classifier.
-    let strong = #"(?i)(?:转成|转换[为成]|转为|压成|另存为|保存(?:为|成)?|输出(?:为)?|导出(?:为)?|convert(?:\s+(?:it|them|these|the files))?\s+(?:to|into)|save\s+as)[^，。；;]{0,24}(?:png|jpe?g|webp|pdf|txt|csv|json|docx?|xlsx?|pptx?|heic|avif|gif|tiff?)\b|(?:压缩|压到|压至|compress)[^，。；;]{0,35}\d+(?:\.\d+)?\s*(?:[kmg]i?b|千字节|兆)\b"#
+    let strong = #"(?i)(?:转成|转换[为成]|转为|改成|改为|修改[成为]|换成|换为|压成|另存为?|保存[成为]|输出(?:为)?|导出(?:为)?|convert(?:\s+(?:it|them|these|the files))?\s+(?:to|into)|save\s+as)[^，。；;]{0,24}(?:png|jpe?g|webp|pdf|txt|csv|json|docx?|xlsx?|pptx?|heic|avif|bmp|gif|tiff?)\b|(?:压缩|压到|压至|compress)[^，。；;]{0,35}\d+(?:\.\d+)?\s*(?:[kmg]i?b|千字节|兆)\b|(?:缩小|缩放|调整|限制)[^，。；;]{0,20}\d+\s*(?:像素|px)\b|(?:合并|拼接|拼成|合成)[^。；;]{0,16}(?:长图|pdf|txt|csv|json|docx?|xlsx?|pptx?|png|jpe?g|webp)"#
     if action.range(of: strong, options: .regularExpression) != nil { return .operation }
     if text != action && action.range(of: fileAction, options: .regularExpression) == nil {
       return .blocked

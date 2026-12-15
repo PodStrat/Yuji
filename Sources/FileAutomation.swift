@@ -24,6 +24,212 @@ enum FileScriptLoop {
     let output: AuditedFile?
     let repairedAudit: Bool
     let repairedDraft: Bool
+    let repairRounds: Int
+  }
+
+  /// Owned sequentially by one FileScriptLoop or FileBatch invocation.
+  final class Session: @unchecked Sendable {
+    let instruction: String
+    let many: Bool
+    let inputTypes: String
+    let timeout: Duration
+    let attempt: Attempt
+    let generate: Generate
+
+    private let startTime = ContinuousClock.now
+    private(set) var roundsUsed = 0
+    private var failures: [String: Error] = [:]
+    private var ledger: [String] = []
+    private var rawDraftByCode: [String: String] = [:]
+    private(set) var lastPreflightValid: PythonScript?
+    private(set) var failedInRealAudit = false
+    private(set) var exhausted = false
+
+    init(instruction: String, many: Bool, inputTypes: String = "", timeout: Duration = FileScriptLoop.timeLimit,
+      attempt: @escaping Attempt = { _, _ in }, generate: @escaping Generate
+    ) {
+      self.instruction = instruction
+      self.many = many
+      self.inputTypes = inputTypes
+      self.timeout = timeout
+      self.attempt = attempt
+      self.generate = generate
+    }
+
+    var canRepair: Bool {
+      !exhausted && roundsUsed < FileScriptLoop.limit && PythonSandbox.available
+        && startTime.duration(to: .now) < timeout
+    }
+
+    func markExhausted() {
+      exhausted = true
+    }
+
+    private var remainingTimeout: Duration {
+      let elapsed = startTime.duration(to: .now)
+      return elapsed < timeout ? timeout - elapsed : .zero
+    }
+
+    func prepare(trial: @escaping @Sendable (PythonScript) async throws -> AuditedFile? = { _ in nil }) async throws -> Verified {
+      try await runWithTimeout {
+        try await self.loop(initialFeedback: "", trial: trial)
+      }
+    }
+
+    func recordRuntimeFailure(script: PythonScript, error: Error) {
+      let raw = rawDraftByCode[script.code] ?? script.code
+      failures[raw] = error
+      failures[script.code] = error
+      if error is FileAuditFailure { failedInRealAudit = true }
+      appendLedger(round: max(1, roundsUsed), stage: "real input and output audit", error: error, source: script.code)
+    }
+
+    func repairFromFailure(script: PythonScript, initialError: Error,
+      trial: @escaping @Sendable (PythonScript) async throws -> AuditedFile?
+    ) async throws -> Verified {
+      recordRuntimeFailure(script: script, error: initialError)
+      let feedback = buildFeedback(stage: "real input and output audit", error: initialError, code: script.code)
+      return try await runWithTimeout {
+        try await self.loop(initialFeedback: feedback, trial: trial)
+      }
+    }
+
+    private func runWithTimeout(_ work: @escaping @Sendable () async throws -> Verified) async throws -> Verified {
+      try Task.checkCancellation()
+      _ = try FileRequirements(instruction)
+      let budget = remainingTimeout
+      guard budget > .zero else {
+        throw VoiceError("生成脚本超时，已停止。请简化要求后重试。")
+      }
+      let (stream, continuation) = AsyncStream<Result<Verified, Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+      let worker = Task {
+        do {
+          let value = try await work()
+          continuation.yield(.success(value))
+        } catch { continuation.yield(.failure(error)) }
+      }
+      let timer = Task {
+        do { try await Task.sleep(for: budget) } catch { return }
+        continuation.yield(.failure(VoiceError("生成脚本超时，已停止。请简化要求后重试。")))
+      }
+      defer { worker.cancel(); timer.cancel(); continuation.finish() }
+      for await result in stream {
+        try Task.checkCancellation()
+        return try result.get()
+      }
+      throw CancellationError()
+    }
+
+    private func loop(initialFeedback: String,
+      trial: @Sendable (PythonScript) async throws -> AuditedFile?
+    ) async throws -> Verified {
+      var feedback = initialFeedback
+      while roundsUsed < FileScriptLoop.limit {
+        try Task.checkCancellation()
+        let round = roundsUsed + 1
+        roundsUsed = round
+        await attempt(round, FileScriptLoop.limit)
+        let draft = try await generate(feedback).trimmingCharacters(in: .whitespacesAndNewlines)
+        try Task.checkCancellation()
+        guard draft != "UNSUPPORTED" else {
+          exhausted = true
+          throw VoiceError("暂不支持这个文件操作，未生成脚本")
+        }
+        if let previous = failures[draft] {
+          exhausted = true
+          if let failure = previous as? FileAuditFailure { throw FileAuditFailure(failure.reason + "。脚本重复，已停止", dimension: failure.dimension) }
+          throw VoiceError("脚本重复，已停止。\(previous.localizedDescription)")
+        }
+        var code = draft
+        var stage = "source validation"
+        do {
+          let candidate = try PythonScript(draft, instruction: instruction, inputTypes: inputTypes)
+          guard candidate.combinesFiles == many else {
+            throw VoiceError(many ? "合并文件需要 def process_many(files)" : "逐个处理需要 def process(data)")
+          }
+          let script = try await candidate.repairingDraft()
+          code = script.code
+          rawDraftByCode[code] = draft
+          if let previous = failures[code] {
+            exhausted = true
+            if let failure = previous as? FileAuditFailure { throw FileAuditFailure(failure.reason + "。脚本重复，已停止", dimension: failure.dimension) }
+            throw VoiceError("脚本重复，已停止。\(previous.localizedDescription)")
+          }
+          stage = "sandbox preflight"
+          try await script.preflight(requireProgress: true)
+          try Task.checkCancellation()
+          lastPreflightValid = script
+          stage = "real input and output audit"
+          let output = try await trial(script)
+          return Verified(
+            script: script,
+            output: output,
+            repairedAudit: failures.values.contains { $0 is FileAuditFailure },
+            repairedDraft: code != candidate.code || round > 1,
+            repairRounds: round - 1
+          )
+        } catch is CancellationError { throw CancellationError() }
+        catch let empty as EmptyFileResult { throw empty }
+        catch let limit as ScriptResourceLimit { throw limit }
+        catch let issue as ScriptPackageIssue { throw issue }
+        catch {
+          try Task.checkCancellation()
+          if stage == "real input and output audit" { failedInRealAudit = true }
+          if stage == "real input and output audit", error is VoiceError { throw error }
+          // System I/O errors may include a private path and cannot be fixed by rewriting Python.
+          guard error is VoiceError || error is FileAuditFailure || error is ScriptDiagnostic else { throw error }
+          let issue = error.localizedDescription
+          failures[draft] = error
+          if code != draft { failures[code] = error }
+          appendLedger(round: round, stage: stage, error: error, source: code)
+          guard round < FileScriptLoop.limit, PythonSandbox.available else {
+            exhausted = true
+            if let failure = error as? FileAuditFailure {
+              throw FileAuditFailure("第\(round)轮，\(failure.reason)", dimension: failure.dimension, retryable: failure.retryable)
+            }
+            throw VoiceError("脚本验证未通过（第\(round)轮）\(issue)")
+          }
+          feedback = buildFeedback(stage: stage, error: error, code: code)
+        }
+      }
+      exhausted = true
+      throw VoiceError("脚本验证未通过，已停止")
+    }
+
+    private func appendLedger(round: Int, stage: String, error: Error, source: String) {
+      let tag: String
+      let summary: String
+      if let diagnostic = error as? ScriptDiagnostic {
+        tag = diagnostic.kind
+        summary = diagnostic.feedback(source: source).replacingOccurrences(of: "\n", with: " ")
+      } else if let audit = error as? FileAuditFailure {
+        tag = audit.dimension ?? "AuditFailure"
+        summary = audit.reason
+      } else {
+        tag = "ValidationError"
+        summary = error.localizedDescription
+      }
+      let entry = "- Round \(round) [\(stage)] \(tag): \(String(summary.prefix(180)))"
+      if ledger.count >= FileScriptLoop.limit {
+        ledger.removeFirst()
+      }
+      ledger.append(entry)
+    }
+
+    private func buildFeedback(stage: String, error: Error, code: String) -> String {
+      let round = max(1, roundsUsed)
+      let issue = error.localizedDescription
+      let detail = (error as? ScriptDiagnostic)?.feedback(source: code) ?? String(issue.prefix(300))
+      let history = ledger.isEmpty ? "" : "\nFailure history (do not repeat these mistakes):\n" + ledger.joined(separator: "\n")
+      return """
+
+        Previous attempt (failed during \(stage)):
+        \(code.prefix(5000))\(history)
+        Attempt \(round) failed during \(stage) with this exact error:
+        \(detail)
+        You MUST fix this failing line and return the COMPLETE corrected Python 3.13 program. Keep working parts. Never hide exceptions or return a placeholder. Do not repeat any failed program.
+        """
+    }
   }
 
   /// Bound the caller's wait even if an inference backend does not cooperate with cancellation.
@@ -32,88 +238,9 @@ enum FileScriptLoop {
     attempt: @escaping Attempt = { _, _ in }, generate: @escaping Generate,
     trial: @escaping @Sendable (PythonScript) async throws -> AuditedFile? = { _ in nil }
   ) async throws -> Verified {
-    try Task.checkCancellation()
-    _ = try FileRequirements(instruction)
-    let (stream, continuation) = AsyncStream<Result<Verified, Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
-    let worker = Task {
-      do {
-        let value = try await verify(instruction: instruction, many: many, inputTypes: inputTypes, attempt: attempt,
-                                     generate: generate, trial: trial)
-        continuation.yield(.success(value))
-      } catch { continuation.yield(.failure(error)) }
-    }
-    let timer = Task {
-      do { try await Task.sleep(for: timeout) } catch { return }
-      continuation.yield(.failure(VoiceError("生成脚本超时，已停止。请简化要求后重试。")))
-    }
-    defer { worker.cancel(); timer.cancel(); continuation.finish() }
-    for await result in stream {
-      try Task.checkCancellation()
-      return try result.get()
-    }
-    throw CancellationError()
-  }
-
-  private static func verify(instruction: String, many: Bool, inputTypes: String, attempt: Attempt, generate: Generate,
-    trial: @Sendable (PythonScript) async throws -> AuditedFile?
-  ) async throws -> Verified {
-    var feedback = ""
-    var failures: [String: Error] = [:]
-    for round in 1...limit {
-      try Task.checkCancellation()
-      await attempt(round, limit)
-      let draft = try await generate(feedback).trimmingCharacters(in: .whitespacesAndNewlines)
-      try Task.checkCancellation()
-      guard draft != "UNSUPPORTED" else { throw VoiceError("暂不支持这个文件操作，未生成脚本") }
-      if let previous = failures[draft] {
-        if let failure = previous as? FileAuditFailure { throw FileAuditFailure(failure.reason + "。脚本重复，已停止") }
-        throw VoiceError("脚本重复，已停止。\(previous.localizedDescription)")
-      }
-      var code = draft
-      var stage = "source validation"
-      do {
-        let candidate = try PythonScript(draft, instruction: instruction, inputTypes: inputTypes)
-        guard candidate.combinesFiles == many else {
-          throw VoiceError(many ? "合并文件需要 def process_many(files)" : "逐个处理需要 def process(data)")
-        }
-        let script = try await candidate.repairingDraft()
-        code = script.code
-        stage = "sandbox preflight"
-        try await script.preflight(requireProgress: true)
-        try Task.checkCancellation()
-        stage = "real input and output audit"
-        return Verified(script: script, output: try await trial(script),
-                        repairedAudit: failures.values.contains { $0 is FileAuditFailure },
-                        repairedDraft: code != candidate.code || round > 1)
-      } catch is CancellationError { throw CancellationError() }
-      catch let empty as EmptyFileResult { throw empty }
-      catch let limit as ScriptResourceLimit { throw limit }
-      catch let issue as ScriptPackageIssue { throw issue }
-      catch {
-        try Task.checkCancellation()
-        if stage == "real input and output audit", error is VoiceError { throw error }
-        // System I/O errors may include a private path and cannot be fixed by rewriting Python.
-        guard error is VoiceError || error is FileAuditFailure || error is ScriptDiagnostic else { throw error }
-        let issue = error.localizedDescription
-        failures[draft] = error
-        guard round < limit, PythonSandbox.available else {
-          if let failure = error as? FileAuditFailure {
-            throw FileAuditFailure("第\(round)轮，\(failure.reason)")
-          }
-          throw VoiceError("脚本验证未通过（第\(round)轮）\(issue)")
-        }
-        let detail = (error as? ScriptDiagnostic)?.feedback(source: code) ?? String(issue.prefix(300))
-        feedback = """
-
-          Attempt \(round) failed during \(stage). Fix this error and return the COMPLETE corrected program.
-          \(detail)
-          Keep working parts. Never hide exceptions or return a placeholder. Do not repeat the failed program.
-          Previous attempt:
-          \(code.prefix(5000))
-          """
-      }
-    }
-    throw VoiceError("脚本验证未通过，已停止")
+    let session = Session(instruction: instruction, many: many, inputTypes: inputTypes,
+                          timeout: timeout, attempt: attempt, generate: generate)
+    return try await session.prepare(trial: trial)
   }
 }
 
@@ -128,6 +255,7 @@ struct FileBatchResult {
   var auditFailures = 0
   var repairedAudit = false
   var repairedDraft = false
+  var repairRounds = 0
   let total: Int
   let combined: Bool
 
@@ -182,8 +310,7 @@ enum FileBatch {
   }
 
   static func inputTypes(_ files: [TaskFile]) -> String {
-    let supported: Set<String> = ["pdf", "docx", "xlsx", "xls", "pptx", "png", "jpeg", "jpg", "webp", "heic", "heif", "csv", "txt", "md", "json"]
-    return Set(files.lazy.map { $0.url.pathExtension.lowercased() }.filter(supported.contains))
+    Set(files.lazy.map { $0.url.pathExtension.lowercased() }.filter(InputProfile.supportedExtensions.contains))
       .sorted().joined(separator: ", ")
   }
 
@@ -197,40 +324,63 @@ enum FileBatch {
       result.stopped = many ? "合并操作需要至少两个文件" : "请先在 Finder 中选中文件"
       return result
     }
-    // Independent files share a single validated program. Only open one input at a time.
+    // Independent files share a single validated program and repair budget, audited on real inputs.
     let tasks = many ? 1 : files.count
+    let session = FileScriptLoop.Session(instruction: instruction, many: many,
+      inputTypes: inputTypes(files), attempt: attempt, generate: generate)
     do {
-      if tasks > 1 {
-        let verified = try await FileScriptLoop.prepare(instruction: instruction, many: false,
-          inputTypes: inputTypes(files), attempt: attempt, generate: generate)
-        result.program = verified.script
-        result.repairedAudit = verified.repairedAudit
-        result.repairedDraft = verified.repairedDraft
-      }
       for index in 0..<tasks {
         try Task.checkCancellation()
         let file = files[index]
         let input = many ? "合并 \(files.count) 个文件" : file.url.lastPathComponent
-        await begin(input, index + 1, tasks)
+        if result.program != nil {
+          await begin(input, index + 1, tasks)
+        }
         do {
           var checks: [String] = []
           let output = try await file.exportCopy(progress: progress) { copy in
             let audited: AuditedFile
             let suffix: String
             if let script = result.program {
-              audited = try await transform(script, copy: copy, files: files, progress: progress)
-              suffix = script.format.rawValue
+              do {
+                audited = try await transform(script, copy: copy, files: files, progress: progress)
+                suffix = script.format.rawValue
+              } catch {
+                if isRepairable(error), session.canRepair {
+                  do {
+                    let repaired = try await session.repairFromFailure(script: script, initialError: error) { candidate in
+                      await begin(input, index + 1, tasks)
+                      return try await transform(candidate, copy: copy, files: files, progress: progress)
+                    }
+                    guard let value = repaired.output else { throw VoiceError("未收到验证结果") }
+                    result.program = repaired.script
+                    result.repairedAudit = result.repairedAudit || repaired.repairedAudit || (error is FileAuditFailure)
+                    result.repairedDraft = result.repairedDraft || repaired.repairedDraft
+                    result.repairRounds = repaired.repairRounds
+                    audited = value
+                    suffix = repaired.script.format.rawValue
+                  } catch is CancellationError { throw CancellationError() }
+                  catch let issue as ScriptPackageIssue { throw issue }
+                  catch let limit as ScriptResourceLimit { throw limit }
+                  catch {
+                    session.markExhausted()
+                    throw error
+                  }
+                } else {
+                  throw error
+                }
+              }
             } else {
-              // Keep the exact audited bytes within the original generation budget. Never execute twice to save.
-              let verified = try await FileScriptLoop.prepare(instruction: instruction, many: many,
-                inputTypes: inputTypes(files), attempt: attempt, generate: generate) { script in
-                await begin(input, 1, 1)
+              // Keep the exact audited bytes within the shared generation/repair budget. Never execute twice to save.
+              let verified = try await session.prepare { script in
+                await begin(input, index + 1, tasks)
                 return try await transform(script, copy: copy, files: files, progress: progress)
               }
               guard let value = verified.output else { throw VoiceError("未收到验证结果") }
               result.program = verified.script
               result.repairedAudit = verified.repairedAudit
               result.repairedDraft = verified.repairedDraft
+              result.repairRounds = verified.repairRounds
               audited = value
               suffix = verified.script.format.rawValue
             }
@@ -250,11 +400,26 @@ enum FileBatch {
             break
           }
           if tasks == 1 { break }
+          if result.program == nil {
+            let timedOut = (error as? VoiceError)?.message.contains("超时") == true
+            if !timedOut, session.failedInRealAudit, let fallback = session.lastPreflightValid {
+              result.program = fallback
+            } else {
+              result.stopped = error.localizedDescription
+              break
+            }
+          }
         }
       }
     } catch is CancellationError { result.cancelled = true }
     catch { result.stopped = error.localizedDescription }
     return result
+  }
+
+  private static func isRepairable(_ error: Error) -> Bool {
+    if error is ScriptDiagnostic { return true }
+    if let audit = error as? FileAuditFailure { return audit.retryable }
+    return false
   }
 
   private static func transform(_ script: PythonScript, copy: Data, files: [TaskFile],
