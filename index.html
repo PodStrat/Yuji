@@ -4,11 +4,33 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f9faf6" />
-    <title>语记 Yuji | Mac 本地语音输入与文件处理</title>
-    <meta
-      name="description"
-      content="听写、翻译、改写和处理文件，全部在你的 Mac 上完成，离线也能用。选中文字说出修改要求，或直接口述要写的内容。"
-    />
+    <title>语记 Yuji | Mac 离线语音输入、中文听写与中英互译</title>
+    <meta name="description" content="语记 Yuji 是一款 Mac 本地语音输入工具。按 Fn 说话，文字直接写到光标处。你还可以用语音改写选中的文字、进行中英互译或处理文件。下载模型后可离线使用，支持搭载 Apple 芯片且运行 macOS 15 或更高版本的 Mac。" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:url" content="https://podstrat.github.io/Yuji/" />
+    <meta property="og:title" content="语记 Yuji | Mac 离线语音输入、中文听写与中英互译" />
+    <meta property="og:description" content="语记 Yuji 是一款 Mac 本地语音输入工具。按 Fn 说话，文字直接写到光标处。你还可以用语音改写选中的文字、进行中英互译或处理文件。下载模型后可离线使用，支持搭载 Apple 芯片且运行 macOS 15 或更高版本的 Mac。" />
+    <meta property="og:image" content="https://podstrat.github.io/Yuji/assets/dictate.jpg" />
+    <meta property="og:image:alt" content="语记在 Mac 上将口述的会议时间转成文字" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="语记 Yuji | Mac 离线语音输入、中文听写与中英互译" />
+    <meta name="twitter:description" content="语记 Yuji 是一款 Mac 本地语音输入工具。按 Fn 说话，文字直接写到光标处。你还可以用语音改写选中的文字、进行中英互译或处理文件。下载模型后可离线使用，支持搭载 Apple 芯片且运行 macOS 15 或更高版本的 Mac。" />
+    <meta name="twitter:image" content="https://podstrat.github.io/Yuji/assets/dictate.jpg" />
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "语记 Yuji",
+      "alternateName": "Yuji",
+      "url": "https://podstrat.github.io/Yuji/",
+      "description": "语记 Yuji 是一款 Mac 本地语音输入工具。按 Fn 说话，文字直接写到光标处。你还可以用语音改写选中的文字、进行中英互译或处理文件。下载模型后可离线使用，支持搭载 Apple 芯片且运行 macOS 15 或更高版本的 Mac。",
+      "applicationCategory": "ProductivityApplication",
+      "operatingSystem": "macOS 15+",
+      "processorRequirements": "Apple silicon",
+      "downloadUrl": "https://github.com/PodStrat/Yuji/releases/latest/download/Yuji-arm64.dmg"
+    }
+    </script>
     <link rel="canonical" href="https://podstrat.github.io/Yuji/" />
     <!-- Keep text and downloads usable while the full layout is unavailable. -->
     <style>
@@ -17,7 +39,7 @@
     </style>
     <!-- Asset URLs use the first 12 hex digits of each file's SHA-256. -->
     <link rel="icon" href="assets/icon.svg?v=aa9b7f2c9d9e" type="image/svg+xml" />
-    <link rel="stylesheet" href="site.css?v=75537c748ec2" />
+    <link rel="stylesheet" href="site.css?v=6963583884a1" />
     <script defer src="site.js?v=917f57eed640"></script>
   </head>
   <body id="top">
@@ -88,7 +110,7 @@
       <section class="hero" aria-labelledby="headline">
         <div class="hero-copy wrap">
           <h1 id="headline"><span>你只管说，</span><em>语记来做。</em></h1>
-          <p>听写、翻译、改写和处理文件，<span>全部在你的 Mac 上完成，<strong>离线也能用。</strong></span></p>
+          <p>语记支持 Mac <strong>离线语音输入</strong>，<span>还能翻译、改写文字和处理文件。</span></p>
         </div>
         <div class="voice-show" role="group" aria-label="切换语记功能演示">
           <div class="voice-landscape">
@@ -455,6 +477,25 @@
             </figcaption>
           </figure>
         </div>
+      </section>
+      <section class="faq wrap" id="faq" aria-labelledby="faq-title">
+        <h2 id="faq-title">Mac 语音输入常见问题</h2>
+        <details>
+          <summary>没有网络也能用语记听写吗？</summary>
+          <p>可以。首次使用时，请联网下载约 3 GB 的模型。之后即使断开网络，语记也能在你的 Mac 上把语音转成文字。</p>
+        </details>
+        <details>
+          <summary>怎么把说的话直接写进备忘录？</summary>
+          <p>在备忘录里点一下要输入的位置，按一下 Fn 开始说话，说完再按一下 Fn。语记会把文字写到光标处。如果按 Fn 时弹出表情面板或启动系统听写，请在「系统设置 → 键盘」中把地球仪键或 Fn 键的动作设为「不执行任何操作」。</p>
+        </details>
+        <details>
+          <summary>怎么说中文，直接输入英文？</summary>
+          <p>把光标放在邮件或聊天输入框里，同时按下 Fn 和左侧 Shift 键，开始说中文。说完按一下 Fn，语记就会输入英文译文。</p>
+        </details>
+        <details>
+          <summary>哪些 Mac 可以安装语记？</summary>
+          <p>语记需要 Apple 芯片和 macOS 15 或更高版本。点开屏幕左上角的苹果菜单，选择「关于本机」，就能查看芯片和系统版本。</p>
+        </details>
       </section>
       <section class="install" id="setup" aria-labelledby="install-title">
         <div class="wrap install-layout">
