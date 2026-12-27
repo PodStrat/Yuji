@@ -1,0 +1,41 @@
+name: Notarize a locally signed Yuji disk image
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft release tag (vX.Y.Z)
+        required: true
+      sha256:
+        description: SHA-256 of the signed Yuji-arm64.dmg before stapling
+        required: true
+permissions:
+  # GitHub only lists private drafts for accounts with push access.
+  contents: write
+jobs:
+  notarize:
+    if: github.repository_id == '1477411249' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: macos-release
+    timeout-minutes: 30
+    env:
+      DIGEST: ${{ inputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Match the draft installer to the local build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          test "$(gh release view "$TAG" --json isDraft -q .isDraft)" = true
+          gh release download "$TAG" -p Yuji-arm64.dmg
+          echo "$DIGEST  Yuji-arm64.dmg" | sha256sum -c -
+      - name: Submit unchanged bytes to Apple
+        env:
+          YUJI_NOTARY_KEY: ${{ secrets.YUJI_NOTARY_KEY }}
+          YUJI_NOTARY_KEY_ID: ${{ secrets.YUJI_NOTARY_KEY_ID }}
+          YUJI_NOTARY_ISSUER_ID: ${{ secrets.YUJI_NOTARY_ISSUER_ID }}
+        run: node script/notarize_local_dmg.mjs

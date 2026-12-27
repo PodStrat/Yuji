@@ -83,6 +83,12 @@ Benchmark 执行规范与跨版本参数对比总账见 [Benchmark Agent 执行�
 
 工作流上传六个附件，核对 GitHub 返回的 SHA-256 后保留发布草稿。工作流也可从 main 手动运行，默认只验收。关闭 `verify_only` 后须提供尚未公开的现有版本标签。已公开版本使用新版本号更新。
 
+### 在本机打包并提交镜像公证
+
+本机用 Developer ID 构建并通过 Xcode 公证 App 后，可以用 `YUJI_REQUIRE_STAPLED_APP=1` 调用 `make_dmg.sh`。校验内部 App 后，在本机用同一团队的 Developer ID 为镜像签名并加时间戳，标识符为 `local.yuji.voice.dmg`。将已签名的 `Yuji-arm64.dmg` 上传到对应标签的发布草稿，并核对本机 SHA-256。
+
+若公证密钥仅存于 GitHub 发布环境，从 main 手动运行 `notarize-local-dmg.yml`，输入标签和附票前的 SHA-256。工作流只校验草稿镜像并提交 Apple 公证，不会构建、替换附件或发布。Apple 接受后，本机对原镜像执行 `xcrun stapler staple`、`xcrun stapler validate` 和 `spctl --assess --type open --context context:primary-signature`，重新挂载验证。生成 Sparkle 更新和最终校验清单后，用已附票镜像替换草稿内的临时附件，复核全部文件再公开。
+
 ## 应用内更新发布
 
 DMG 和程序更新 ZIP 均不包含模型权重。语记从 1.0.14 起直接检查签名的 Sparkle appcast，使用其中的版本号、系统要求和更新记录。为兼容旧客户端，CI 仍生成签名的 Yuji-update.json、与旧版一致的 YujiModels.json 清单内容和语音分词器附件。旧客户端升级前准备到 ModelSets 目录的默认模型可继续使用。
