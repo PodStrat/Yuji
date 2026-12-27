@@ -92,10 +92,13 @@ jobs:
           YUJI_NOTARY_KEY: ${{ secrets.YUJI_NOTARY_KEY }}
           YUJI_NOTARY_KEY_ID: ${{ secrets.YUJI_NOTARY_KEY_ID }}
           YUJI_NOTARY_ISSUER_ID: ${{ secrets.YUJI_NOTARY_ISSUER_ID }}
-        run: ./script/notarize_app.sh dist/语记.app
-      - name: Build, mount, and validate the disk image
+        run: ./script/notarize.sh dist/语记.app
+      - name: Sign, notarize, staple and validate the disk image
         env:
-          YUJI_REQUIRE_STAPLED_APP: "1"
+          YUJI_RELEASE_DMG: "1"
+          YUJI_NOTARY_KEY: ${{ secrets.YUJI_NOTARY_KEY }}
+          YUJI_NOTARY_KEY_ID: ${{ secrets.YUJI_NOTARY_KEY_ID }}
+          YUJI_NOTARY_ISSUER_ID: ${{ secrets.YUJI_NOTARY_ISSUER_ID }}
         run: ./script/make_dmg.sh dist/语记.app dist/assets
       - name: Sign the in-app update and feed
         env:

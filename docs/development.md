@@ -77,11 +77,11 @@ Benchmark 执行规范与跨版本参数对比总账见 [Benchmark Agent 执行�
 
 在 `docs/releases/X.Y.Z.md` 写下该版本面向用户的中文更新记录。打包时也可通过 `YUJI_RELEASE_SUMMARY` 提供这段 Markdown。更新窗口与 GitHub Release 共用签名更新源中的同一份记录。
 
-将修改合并到 main 后，给对应提交创建并推送 vX.Y.Z 标签。GitHub Actions 会在 Apple Silicon 运行器上构建、打包、实际挂载镜像，检查签名、架构、模型清单及安装包未包含权重，然后上传附件并核对 GitHub 返回的 SHA-256。签名后先完成 Apple 公证并附上票据，再生成安装包和应用内更新；所有附件齐备后 Release 才会公开。工作流可从 main 手动运行，默认只验收、不发布；关闭 verify_only 后须提供尚未公开的现有版本标签。已公开版本使用新版本号更新。
+将修改合并到 main 后，给对应提交创建并推送 vX.Y.Z 标签。GitHub Actions 在 Apple Silicon 运行器上构建，先用 Developer ID 签名语记 App，提交 Apple 公证并附上票据。安装镜像和应用内更新包使用同一个已公证的 App。
 
-应用安装镜像为单个 DMG。公开 CI 默认使用临时签名。
+发布时，`make_dmg.sh` 通过 `YUJI_RELEASE_DMG=1` 为 DMG 单独签名、公证并附上票据。流程检查镜像的签名身份、系统评估结果和完整性，再挂载镜像核对 Applications 链接、应用签名、公证票据、架构、内置运行环境和模型清单。镜像不含模型权重。所有校验通过后才计算最终 SHA-256，并在上传前再次检查票据和系统评估结果。本地开发可以不带发布参数制作未签名的测试镜像。
 
-语记 1.0.5 使用本机钥匙串中的 Developer ID Application 证书签名，团队 ID 为 `QNQR296DT7`。使用相同的 Xcode 分发方式分别为完整 App 和去掉内置模型的更新 App 提交 Apple 公证，以保持两者的指定签名要求一致。拿到附有公证票据的 App 后，用 `make_dmg.sh` 打包完整 App，并把公证后的更新 App 作为 `make_update.py` 的第三个参数传入。发布前检查解包后的 App 仍带有公证票据。
+工作流上传六个附件，核对 GitHub 返回的 SHA-256 后保留发布草稿。工作流也可从 main 手动运行，默认只验收。关闭 `verify_only` 后须提供尚未公开的现有版本标签。已公开版本使用新版本号更新。
 
 ## 应用内更新发布
 
@@ -109,6 +109,12 @@ swiftc -O -parse-as-library Sources/ModelInventory.swift Verification/LegacyUpda
 本机已安装文字模型时，运行 `python3 Verification/DictationFlowChecks.py` 复测 Fn 的听写和词典提示，以及 Fn + 空格的口述写作和选区改写。运行 `python3 Verification/DictationLiteralChecks.py` 复测另 24 条提问和命令能否逐字保留。两组测试只用合成输入，不读实际的选区和听写历史。
 
 运行 `./script/check_regressions.sh`。它与 Release CI 共用，覆盖听写、数字、分流、文件历史、模型下载、旧版模型更新、剪贴板和快捷键。它不启动正式语记，不代表真机通过。
+
+复测设置侧栏时，打开「使用与权限」，依次点击「模型管理」「快捷键」「使用与权限」，重复两轮。核对侧栏选中项与右侧内容一致，再从权限页点击「更改剪贴板历史快捷键」验证页面跳转。用以下命令查询本次进程的 SwiftUI 警告，结果应为零条。仅运行 `--bench-models-ui` 会绕过侧栏点击。
+
+```bash
+/usr/bin/log show --last 5m --style compact --predicate "processID == $(pgrep -x Yuji) AND eventMessage CONTAINS 'Publishing changes from within view updates'"
+```
 
 签名和公证通过后，tag 工作流只创建 GitHub Release 草稿，不更新线上 Sparkle feed。用草稿里的 DMG 和更新 ZIP 在指定的物理 MacBook Air 验证菜单栏、设置跳转、Fn 快捷键、跨应用粘贴与旧版升级。记录候选提交、macOS 版本、安装包与更新 ZIP 的 SHA-256 及每项结果。没有机器、权限或验证证据时，记为未运行，不以 Pro、虚拟机或 CI 代替。
 

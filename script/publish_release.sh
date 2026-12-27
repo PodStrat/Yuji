@@ -5,6 +5,11 @@ assets="${2:?missing asset-directory}"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Use a stable version tag, e.g. v1.0.1" >&2; exit 1; }
 [[ -f "$assets/Yuji-arm64.dmg" && -f "$assets/SHA256SUMS.txt" ]]
 ( cd "$assets" && shasum -a 256 -c SHA256SUMS.txt )
+if [[ "${YUJI_RELEASE_NOTARIZED:-0}" == 1 ]]; then
+  # Do not stage an unsigned or unstapled installer, even if packaging was skipped.
+  xcrun stapler validate "$assets/Yuji-arm64.dmg"
+  spctl --assess --type open --context context:primary-signature --verbose=2 "$assets/Yuji-arm64.dmg"
+fi
 notes="$(mktemp)"
 trap 'rm -f "$notes"' EXIT
 cat >"$notes" <<'BODY'

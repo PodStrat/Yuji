@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Observation
 import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
@@ -29,8 +30,8 @@ enum SettingsPane: String, CaseIterable, Identifiable {
   }
 }
 
-@MainActor private final class SettingsSelection: ObservableObject {
-  @Published var pane: SettingsPane = .permissions
+@MainActor @Observable private final class SettingsSelection {
+  var pane: SettingsPane = .permissions
 }
 
 @MainActor final class Windows: NSObject, NSWindowDelegate {
@@ -153,14 +154,14 @@ enum SettingsPane: String, CaseIterable, Identifiable {
 
 private struct SettingsView: View {
   let owner: VoiceApp
-  @ObservedObject var selection: SettingsSelection
+  let selection: SettingsSelection
   @State private var visitedPanes: Set<SettingsPane> = []
 
   var body: some View {
     HStack(spacing: 0) {
       List(selection: Binding<SettingsPane?>(
         get: { selection.pane },
-        set: { if let pane = $0 { selection.pane = pane } }
+        set: { if let pane = $0, pane != selection.pane { selection.pane = pane } }
       )) {
         Section("输入") { paneRows(SettingsPane.input) }
         Section("语音工具") { paneRows(SettingsPane.voice) }

@@ -3,6 +3,14 @@
 set -euo pipefail
 app="${1:?usage: make_dmg.sh /path/to/语记.app output-directory}"
 output="${2:?missing output directory}"
+release="${YUJI_RELEASE_DMG:-0}"
+if [[ "$release" == 1 ]]; then
+  identity="${YUJI_SIGN_IDENTITY:?Missing Developer ID signing identity}"
+  team="${YUJI_DEVELOPER_ID_TEAM_ID:?Missing Developer ID team}"
+  [[ "$identity" =~ ^[A-F0-9]{40}$ && "$team" =~ ^[A-Z0-9]{10}$ ]]
+  # Keep the key out of the environment of packaging and runtime checks.
+  export -n YUJI_NOTARY_KEY
+fi
 mkdir -p "$output"
 output="$(cd "$output" && pwd)"
 work="$(mktemp -d "$output/.image.XXXXXX")"
@@ -47,15 +55,23 @@ for attempt in 1 2 3; do
     created=1
     break
   fi
-  sleep 3
+  if [[ "$attempt" != 3 ]]; then sleep 3; fi
 done
 [[ "$created" == 1 ]] || { echo "Failed to create $name.dmg" >&2; exit 1; }
-hdiutil verify "$work/assets/$name.dmg"
-hdiutil attach -nobrowse -noautoopen -readonly -mountpoint "$mountpoint" "$work/assets/$name.dmg"
+dmg="$work/assets/$name.dmg"
+if [[ "$release" == 1 ]]; then
+  # Stapling changes the image, so do it before the final mount and checksums.
+  codesign --sign "$identity" --timestamp --identifier local.yuji.voice.dmg "$dmg"
+  YUJI_NOTARY_KEY="${YUJI_NOTARY_KEY:?Missing notarization key}" "$(dirname "$0")/notarize.sh" "$dmg"
+  unset YUJI_NOTARY_KEY
+  codesign --verify --strict -R="anchor apple generic and identifier \"local.yuji.voice.dmg\" and certificate leaf[subject.OU] = \"$team\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" "$dmg"
+fi
+hdiutil verify "$dmg"
+hdiutil attach -nobrowse -noautoopen -readonly -mountpoint "$mountpoint" "$dmg"
 mounted=1
 [[ "$(readlink "$mountpoint/Applications")" == /Applications ]]
 codesign --verify --deep --strict "$mountpoint/语记.app"
-if [[ "${YUJI_REQUIRE_STAPLED_APP:-0}" == 1 ]]; then
+if [[ "$release" == 1 || "${YUJI_REQUIRE_STAPLED_APP:-0}" == 1 ]]; then
   xcrun stapler validate "$mountpoint/语记.app"
 fi
 /usr/bin/lipo "$mountpoint/语记.app/Contents/MacOS/Yuji" -verify_arch arm64
