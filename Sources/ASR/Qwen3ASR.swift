@@ -1145,17 +1145,22 @@ public class Qwen3ASRModel: Module {
         audio: MLXArray,
         maxTokens: Int,
         context: String,
+        terms: [String] = [],
         shouldContinue: (() -> Bool)? = nil
     ) throws -> (text: String, language: String?) {
+        let keepFeatures = !terms.isEmpty
         func decode(
             _ samples: MLXArray,
+            context promptContext: String = context,
             language: String?,
             checkRepeatedWord: Bool = true,
-            precomputedFeatures: (audioFeatures: MLXArray, numAudioTokens: Int)? = nil
+            precomputedFeatures: (audioFeatures: MLXArray, numAudioTokens: Int)? = nil,
+            retainFeatures: Bool = keepFeatures
         ) throws -> DecodedChunk {
-            try decodeChunk(audio: samples, maxTokens: maxTokens, context: context, language: language,
+            try decodeChunk(audio: samples, maxTokens: maxTokens, context: promptContext, language: language,
                 checkRepeatedWord: useCalibratedDecoder && checkRepeatedWord,
                 precomputedFeatures: precomputedFeatures,
+                retainFeatures: retainFeatures,
                 shouldContinue: shouldContinue)
         }
         var result = try decode(audio, language: nil)
@@ -1178,9 +1183,27 @@ public class Qwen3ASRModel: Module {
             let left = positions.asType(.int32)
             let fraction = positions - left.asType(.float32)
             let resampled = audio[left] * (1 - fraction) + audio[minimum(left + 1, audio.size - 1)] * fraction
-            let replay = try decode(resampled, language: result.language, checkRepeatedWord: false)
+            let replay = try decode(resampled, language: result.language, checkRepeatedWord: false, retainFeatures: false)
             if spokenUnits(replay.text) == spokenUnits(alternative) {
                 result.text = alternative
+            }
+        }
+        if !terms.isEmpty,
+           SpeechTextPolicy.isDictionaryEchoCandidate(result.text, terms: terms),
+           shouldContinue?() != false
+        {
+            // When the decoder outputs mostly dictionary prompt terms, verify against
+            // a context-free pass over the same audio features to reject silence hallucinations.
+            let unbiased = try decode(
+                audio,
+                context: "",
+                language: nil,
+                checkRepeatedWord: false,
+                precomputedFeatures: result.cachedFeatures,
+                retainFeatures: false
+            )
+            if !SpeechTextPolicy.unbiasedCorroborates(result.text, unbiased: unbiased.text) {
+                return ("", nil)
             }
         }
         return (result.text, result.language)
@@ -1210,6 +1233,7 @@ public class Qwen3ASRModel: Module {
         language: String?,
         checkRepeatedWord: Bool,
         precomputedFeatures: (audioFeatures: MLXArray, numAudioTokens: Int)? = nil,
+        retainFeatures: Bool = false,
         shouldContinue: (() -> Bool)? = nil
     ) throws -> DecodedChunk {
         try Task.checkCancellation()
@@ -1360,7 +1384,7 @@ public class Qwen3ASRModel: Module {
             generatedTokens[alternative.index] = alternative.token
             return parseGeneratedChunk(tokenizer.decode(tokens: generatedTokens), forcedLanguage: language).text
         }
-        let cachedFeatures = triedMixedLanguage ? (audioFeatures, numAudioTokens) : nil
+        let cachedFeatures = (triedMixedLanguage || retainFeatures) ? (audioFeatures, numAudioTokens) : nil
         return DecodedChunk(text: parsed.text, language: parsed.language,
             triedMixedLanguage: triedMixedLanguage, polarityAlternative: alternativeText,
             cachedFeatures: cachedFeatures)

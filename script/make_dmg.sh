@@ -61,7 +61,11 @@ done
 dmg="$work/assets/$name.dmg"
 if [[ "$release" == 1 ]]; then
   # Stapling changes the image, so do it before the final mount and checksums.
-  codesign --sign "$identity" --timestamp --identifier local.yuji.voice.dmg "$dmg"
+  dmg_sign=(codesign --sign "$identity" --timestamp --identifier local.yuji.voice.dmg)
+  if [[ -n "${YUJI_SIGN_KEYCHAIN:-}" ]]; then
+    dmg_sign+=(--keychain "$YUJI_SIGN_KEYCHAIN")
+  fi
+  "${dmg_sign[@]}" "$dmg"
   YUJI_NOTARY_KEY="${YUJI_NOTARY_KEY:?Missing notarization key}" "$(dirname "$0")/notarize.sh" "$dmg"
   unset YUJI_NOTARY_KEY
   codesign --verify --strict -R="anchor apple generic and identifier \"local.yuji.voice.dmg\" and certificate leaf[subject.OU] = \"$team\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" "$dmg"

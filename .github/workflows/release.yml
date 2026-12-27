@@ -19,7 +19,7 @@ concurrency:
 jobs:
   release:
     if: github.repository_id == '1477411249' && (github.event_name == 'push' || github.ref == 'refs/heads/main')
-    runs-on: macos-26
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 90
     environment: macos-release
     permissions:
@@ -72,21 +72,38 @@ jobs:
           YUJI_DEVELOPER_ID_P12: ${{ secrets.YUJI_DEVELOPER_ID_P12 }}
           YUJI_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.YUJI_DEVELOPER_ID_P12_PASSWORD }}
         run: ./script/prepare_release_signing.sh
-      - name: Cache Swift packages and bundled Python sources
-        uses: actions/cache@v4
-        with:
-          path: |
-            .build-local/packages
-            .build-local/runtime-source
-          key: yuji-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Yuji.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'script/bundle_python.py', 'Support/OfficePackages.json') }}
+      - name: Restore local Swift packages and Python runtime cache
+        run: |
+          set -euo pipefail
+          cache_root="$HOME/Library/Caches/YujiReleaseRunner"
+          mkdir -p .build-local "$cache_root"
+          for name in packages runtime-source; do
+            if [[ -d "$cache_root/$name" && ! -d ".build-local/$name" ]]; then
+              cp -cR "$cache_root/$name" ".build-local/$name" 2>/dev/null || ditto "$cache_root/$name" ".build-local/$name"
+            fi
+          done
       - name: Build the native Release app
         env:
           YUJI_USE_CHECKED_PROJECT: '1'
-          YUJI_BUILD_JOBS: '3'
+          YUJI_BUILD_JOBS: '6'
         run: |
           if [[ "$VERIFY_ONLY" != true ]]; then export YUJI_RELEASE_VERSION="${RELEASE_TAG#v}"; fi
           ./script/build_and_run.sh --package
           ./script/check_python_tasks.sh
+      - name: Save local Swift packages and Python runtime cache
+        run: |
+          set -euo pipefail
+          cache_root="$HOME/Library/Caches/YujiReleaseRunner"
+          mkdir -p "$cache_root"
+          for name in packages runtime-source; do
+            if [[ -d ".build-local/$name" ]]; then
+              tmp="$cache_root/.$name.tmp.$$"
+              rm -rf "$tmp"
+              cp -cR ".build-local/$name" "$tmp" 2>/dev/null || ditto ".build-local/$name" "$tmp"
+              rm -rf "$cache_root/$name"
+              mv "$tmp" "$cache_root/$name"
+            fi
+          done
       - name: Notarize and staple the Developer ID app
         env:
           YUJI_NOTARY_KEY: ${{ secrets.YUJI_NOTARY_KEY }}
@@ -105,6 +122,7 @@ jobs:
           YUJI_UPDATE_SIGNING_KEY: ${{ secrets.YUJI_UPDATE_SIGNING_KEY }}
         run: |
           python3 script/make_update.py dist/语记.app dist/assets dist/语记.app
+          rm -rf "$RUNNER_TEMP/verify-yuji-update"
           ditto -x -k dist/assets/Yuji-update.zip "$RUNNER_TEMP/verify-yuji-update"
           xcrun stapler validate "$RUNNER_TEMP/verify-yuji-update/语记.app"
           env -i PATH=/nonexistent "$RUNNER_TEMP/verify-yuji-update/语记.app/Contents/MacOS/Yuji" --check-python-runtime
@@ -114,3 +132,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           YUJI_RELEASE_NOTARIZED: '1'
         run: ./script/publish_release.sh "$RELEASE_TAG" dist/assets
+      - name: Clean up temporary release keychain and verification files
+        if: always()
+        run: |
+          if [[ -n "${YUJI_SIGN_KEYCHAIN:-}" && -f "$YUJI_SIGN_KEYCHAIN" ]]; then
+            security delete-keychain "$YUJI_SIGN_KEYCHAIN" >/dev/null 2>&1 || true
+          fi
+          rm -rf "$RUNNER_TEMP/verify-yuji-update" || true

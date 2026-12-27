@@ -9,6 +9,227 @@ enum SpeechTextPolicy {
     }
   }
 
+  static func hasSpokenContent(_ text: String) -> Bool {
+    text.contains { $0.isLetter || $0.isNumber }
+  }
+
+  // Detect transcripts that are largely or wholly copied from the ASR context
+  // term list (e.g. "药丸、只、Worktree、语记。" or a single hallucinated term)
+  // so the decoder can re-verify them without context biasing.
+  static func isDictionaryEchoCandidate(_ text: String, terms: [String]) -> Bool {
+    guard !terms.isEmpty, hasSpokenContent(text) else { return false }
+    let chars = spokenChars(of: text)
+    guard !chars.isEmpty else { return false }
+
+    struct NormalizedTerm {
+      let key: String
+      let scalars: [Unicode.Scalar]
+      let startsASCII: Bool
+      let endsASCII: Bool
+    }
+    var seenKeys = Set<String>()
+    var normalizedTerms: [NormalizedTerm] = []
+    for rawTerm in terms {
+      let scalars = spokenChars(of: rawTerm).map(\.scalar)
+      guard !scalars.isEmpty else { continue }
+      let key = String(String.UnicodeScalarView(scalars))
+      guard seenKeys.insert(key).inserted else { continue }
+      normalizedTerms.append(NormalizedTerm(
+        key: key,
+        scalars: scalars,
+        startsASCII: scalars.first?.isASCII == true,
+        endsASCII: scalars.last?.isASCII == true))
+    }
+    guard !normalizedTerms.isEmpty else { return false }
+    normalizedTerms.sort { $0.scalars.count > $1.scalars.count }
+
+    var matched = [Bool](repeating: false, count: chars.count)
+    var distinctMatched = Set<String>()
+    var i = 0
+    while i < chars.count {
+      var advanced = false
+      for term in normalizedTerms {
+        let len = term.scalars.count
+        guard i + len <= chars.count else { continue }
+        if term.startsASCII && !chars[i].startsWord { continue }
+        if term.endsASCII && !chars[i + len - 1].endsWord { continue }
+        var eq = true
+        for k in 0..<len where chars[i + k].scalar != term.scalars[k] {
+          eq = false
+          break
+        }
+        if eq {
+          for k in 0..<len { matched[i + k] = true }
+          distinctMatched.insert(term.key)
+          i += len
+          advanced = true
+          break
+        }
+      }
+      if !advanced { i += 1 }
+    }
+    guard !distinctMatched.isEmpty else { return false }
+
+    // Count spoken units (1 per non-ASCII character, 1 per contiguous ASCII word)
+    // so long English terms in a normal Chinese sentence do not skew coverage.
+    var totalUnits = 0
+    var matchedUnits = 0
+    var fillerUnits = 0
+    var idx = 0
+    while idx < chars.count {
+      if chars[idx].isASCII {
+        var end = idx + 1
+        while end < chars.count && chars[end].isASCII && !chars[end].startsWord { end += 1 }
+        let unitMatched = (idx..<end).allSatisfy { matched[$0] }
+        let word = String(String.UnicodeScalarView(chars[idx..<end].map(\.scalar)))
+        totalUnits += 1
+        if unitMatched {
+          matchedUnits += 1
+        } else if ["uh", "um", "er", "ah", "hm", "hmm"].contains(word) {
+          fillerUnits += 1
+        }
+        idx = end
+      } else {
+        totalUnits += 1
+        if matched[idx] {
+          matchedUnits += 1
+        } else if "嗯啊呃哦唉嘛呢吧啦呀".unicodeScalars.contains(chars[idx].scalar) {
+          fillerUnits += 1
+        }
+        idx += 1
+      }
+    }
+
+    let substantiveUnits = max(1, totalUnits - fillerUnits)
+    if matchedUnits * 4 >= substantiveUnits * 3 { return true }
+    if distinctMatched.count >= 2 && matchedUnits * 2 >= substantiveUnits { return true }
+    return false
+  }
+
+  static func unbiasedCorroborates(_ biased: String, unbiased: String) -> Bool {
+    guard hasSpokenContent(biased), hasSpokenContent(unbiased) else { return false }
+    let a = latinReading(biased)
+    let b = latinReading(unbiased)
+    guard !a.isEmpty, !b.isEmpty else { return false }
+    if a == b { return true }
+
+    let minLen = min(a.count, b.count)
+    let maxLen = max(a.count, b.count)
+    guard minLen * 2 >= maxLen else { return false }
+
+    let dist = editDistance(Array(a), Array(b))
+    if maxLen >= 4 {
+      if dist * 2 <= maxLen { return true }
+    } else if dist <= 1 {
+      return true
+    }
+
+    let pa = phoneticSkeleton(a)
+    let pb = phoneticSkeleton(b)
+    guard pa.count >= 2, pb.count >= 2, pa.first == pb.first else { return false }
+    let pDist = editDistance(Array(pa), Array(pb))
+    let pMax = max(pa.count, pb.count)
+    return pDist * 3 <= pMax
+  }
+
+  static func hintedTerms(from hints: String) -> [String] {
+    var terms: [String] = []
+    for rawLine in hints.split(whereSeparator: \.isNewline) {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if line.hasPrefix("Preferred spelling: ") {
+        let term = String(line.dropFirst("Preferred spelling: ".count))
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !term.isEmpty { terms.append(term) }
+      } else if line.hasPrefix("In this context the user previously corrected "),
+        let range = line.range(of: " to ", options: .backwards)
+      {
+        let term = String(line[range.upperBound...])
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !term.isEmpty { terms.append(term) }
+      }
+    }
+    return terms
+  }
+
+  private struct SpokenChar {
+    let scalar: Unicode.Scalar
+    let isASCII: Bool
+    let startsWord: Bool
+    var endsWord: Bool
+  }
+
+  private static func spokenChars(of text: String) -> [SpokenChar] {
+    let folded = text.folding(
+      options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive],
+      locale: Locale(identifier: "en_US_POSIX"))
+    var result: [SpokenChar] = []
+    var sawSeparator = true
+    for scalar in folded.unicodeScalars {
+      if CharacterSet.alphanumerics.contains(scalar) {
+        let isASCII = scalar.isASCII
+        let scriptChanged = result.last.map { $0.isASCII != isASCII } ?? false
+        if scriptChanged, !result.isEmpty {
+          result[result.count - 1].endsWord = true
+        }
+        result.append(SpokenChar(
+          scalar: scalar,
+          isASCII: isASCII,
+          startsWord: sawSeparator || scriptChanged,
+          endsWord: false))
+        sawSeparator = false
+      } else {
+        if !result.isEmpty { result[result.count - 1].endsWord = true }
+        sawSeparator = true
+      }
+    }
+    if !result.isEmpty { result[result.count - 1].endsWord = true }
+    return result
+  }
+
+  private static func latinReading(_ text: String) -> String {
+    let latin = text.applyingTransform(.toLatin, reverse: false)?.folding(
+      options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+      locale: Locale(identifier: "en_US_POSIX")
+    ) ?? text.lowercased()
+    return String(latin.unicodeScalars.filter { $0.isASCII && CharacterSet.alphanumerics.contains($0) })
+  }
+
+  private static func phoneticSkeleton(_ latin: String) -> String {
+    let letters = latin.filter { $0.isASCII && $0.isLetter }
+    guard let first = letters.first else { return latin }
+    func group(_ c: Character) -> Character? {
+      for (i, set) in ["bfpv", "cgjkqsxz", "dt", "l", "mn", "r"].enumerated() where set.contains(c) {
+        return Character(String(i + 1))
+      }
+      return nil
+    }
+    let head: Character = (first == "c" || first == "q") ? "k" : first
+    var key = String(head)
+    var prev = group(first)
+    for c in letters.dropFirst() {
+      let value = group(c)
+      if let value, value != prev { key.append(value) }
+      prev = value
+    }
+    return key
+  }
+
+  private static func editDistance<T: Equatable>(_ lhs: [T], _ rhs: [T]) -> Int {
+    if lhs.isEmpty { return rhs.count }
+    if rhs.isEmpty { return lhs.count }
+    var prev = Array(0...rhs.count)
+    var curr = [Int](repeating: 0, count: rhs.count + 1)
+    for (i, a) in lhs.enumerated() {
+      curr[0] = i + 1
+      for (j, b) in rhs.enumerated() {
+        let cost = a == b ? 0 : 1
+        curr[j + 1] = min(prev[j + 1] + 1, curr[j] + 1, prev[j] + cost)
+      }
+      swap(&prev, &curr)
+    }
+    return prev[rhs.count]
+  }
+
   // Alternate decoding is cleanup for predominantly English results, not a
   // fallback for Chinese transcripts that simply lack any English.
   static func retryEnglishAfterAmbiguousHeader(_ text: String) -> Bool {

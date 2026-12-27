@@ -47,6 +47,84 @@ import Foundation
     precondition(SpeechTextPolicy.acceptEnglishRetry("A better draft", original: "draft"))
     precondition(!SpeechTextPolicy.acceptEnglishRetry("", original: "draft"))
     precondition(!SpeechTextPolicy.acceptEnglishRetry("English translation", original: "真正的中文"))
+
+    // Spoken content checks reject punctuation-only or blank ASR transcripts.
+    for empty in ["", "   ", "...", "。", "，、？！", "…\n"] {
+      precondition(!SpeechTextPolicy.hasSpokenContent(empty), "Expected no spoken content: \(empty)")
+    }
+    for spoken in ["嗯", "OK", "123", "语记", "Worktree."] {
+      precondition(SpeechTextPolicy.hasSpokenContent(spoken), "Expected spoken content: \(spoken)")
+    }
+
+    // Dictionary echo detection catches verbatim, subset, single-term, and filler-wrapped echoes,
+    // while leaving normal dictation containing dictionary terms untouched.
+    let dictTerms = ["药丸", "只", "Worktree", "语记", "mac", "Claude"]
+    for echo in [
+      "药丸、只、Worktree、语记。",
+      "药丸、只、Worktree、语记、mac、Claude。",
+      "药丸、语记。",
+      "Worktree.",
+      "嗯，药丸、只、Worktree、语记。",
+      "药丸、只、Work tree、语记。",
+      "语记。",
+      "只。",
+    ] {
+      precondition(SpeechTextPolicy.isDictionaryEchoCandidate(echo, terms: dictTerms),
+        "Expected dictionary echo candidate: \(echo)")
+    }
+    for normal in [
+      "今天下午三点开会。",
+      "把语记的药丸改一下。",
+      "machine learning is great",
+      "只要做好就行",
+      "请核对 Kafka topic、consumer group 和 offset，再把结果贴进 issue。",
+    ] {
+      let terms = normal.contains("Kafka")
+        ? ["Kafka", "topic", "consumer group", "offset", "issue"] : dictTerms
+      precondition(!SpeechTextPolicy.isDictionaryEchoCandidate(normal, terms: terms),
+        "Unexpected dictionary echo candidate: \(normal)")
+    }
+
+    // Context-free corroboration keeps genuinely spoken terms and rejects silence/noise hallucinations.
+    for (biased, unbiased) in [
+      ("药丸之 Worktree 语记。", "药丸之Work Tree雨季。"),
+      ("语记。", "预计。"),
+      ("语记。", "雨季。"),
+      ("药丸。", "要玩。"),
+      ("只。", "指。"),
+      ("Worktree.", "Work tree."),
+      ("Worktree.", "Worktry."),
+      ("mac.", "麦克。"),
+      ("Claude.", "克劳德。"),
+      ("API", "A P I"),
+      ("Looma", "Luma"),
+    ] {
+      precondition(SpeechTextPolicy.unbiasedCorroborates(biased, unbiased: unbiased),
+        "Expected corroboration: \(biased) vs \(unbiased)")
+    }
+    for (biased, unbiased) in [
+      ("药丸、只、Worktree、语记。", ""),
+      ("药丸、只、Worktree、语记。", "..."),
+      ("药丸、只、Worktree、语记。", "嗯。"),
+      ("药丸、只、Worktree、语记。", "我呢，比你聪明，聪明。"),
+      ("药丸、只、Worktree、语记。", "我平时不不不不。"),
+      ("药丸、语记。", "我平时不不不不。"),
+      ("Worktree.", ""),
+      ("Worktree.", "嗯。"),
+      ("语记。", "嗯。"),
+      ("只。", "嗯。"),
+      ("mac.", "嗯。"),
+    ] {
+      precondition(!SpeechTextPolicy.unbiasedCorroborates(biased, unbiased: unbiased),
+        "Unexpected corroboration: \(biased) vs \(unbiased)")
+    }
+
+    let extracted = SpeechTextPolicy.hintedTerms(from: """
+      Preferred spelling: Worktree
+      In this context the user previously corrected 雨季 to 语记
+      Prefer concise wording while preserving every fact.
+      """)
+    precondition(extracted == ["Worktree", "语记"], "Unexpected hintedTerms: \(extracted)")
     print("Speech routing, literal translation, punctuation and language guard checks passed")
   }
 }

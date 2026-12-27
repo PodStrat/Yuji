@@ -14,10 +14,11 @@ struct Transcript: Sendable {
   var language: String
 
   static func joined(_ parts: [Self]) throws -> Self {
-    guard let longest = parts.max(by: { $0.text.count < $1.text.count }) else {
+    let spoken = parts.filter { SpeechTextPolicy.hasSpokenContent($0.text) }
+    guard let longest = spoken.max(by: { $0.text.count < $1.text.count }) else {
       throw VoiceError("没有听到清晰的人声。")
     }
-    return Self(text: parts.map(\.text).joined(separator: " "), language: longest.language)
+    return Self(text: spoken.map(\.text).joined(separator: " "), language: longest.language)
   }
 }
 let now = { ProcessInfo.processInfo.systemUptime }
@@ -103,7 +104,7 @@ actor SpeechEngine {
 
   func recognize(_ audio: [Float], terms: [String]) async throws -> Recognition {
     let start = now()
-    guard audio.count >= 1600, vDSP.maximumMagnitude(audio) > 0.003 else {
+    guard SpeechActivity.hasActiveSignal(in: audio) else {
       return Recognition(transcript: Transcript(text: "", language: ""), classifiedAsSpeech: false,
         classifierSeconds: now() - start, queueSeconds: 0, decoderSeconds: 0)
     }
@@ -125,6 +126,7 @@ actor SpeechEngine {
         audio: MLXArray(audio),
         maxTokens: max(40, Int(Double(audio.count) / 16000 * 12) + 24),
         context: contextText,
+        terms: terms,
         shouldContinue: { !rejection.isRejected })
       let finished = now()
       return (output: output, queue: acquired - start, decoder: finished - acquired)
@@ -137,9 +139,11 @@ actor SpeechEngine {
     }
 
     let language = decoded.output.language?.lowercased() ?? ""
+    let trimmed = decoded.output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let text = SpeechTextPolicy.hasSpokenContent(trimmed) ? trimmed : ""
     let transcript = Transcript(
-      text: decoded.output.text.trimmingCharacters(in: .whitespacesAndNewlines),
-      language: language.contains("english") ? "en" : language.contains("chinese") ? "zh" : language
+      text: text,
+      language: text.isEmpty ? "" : (language.contains("english") ? "en" : language.contains("chinese") ? "zh" : language)
     )
     return Recognition(
       transcript: transcript, classifiedAsSpeech: true,
@@ -1514,7 +1518,7 @@ actor Writer {
 
   func draft(_ raw: Transcript, mode: VoiceMode, hints: String) async throws -> String {
     try Task.checkCancellation()
-    guard !raw.text.isEmpty else { throw VoiceError("没有听到清晰的人声。") }
+    guard SpeechTextPolicy.hasSpokenContent(raw.text) else { throw VoiceError("没有听到清晰的人声。") }
     switch mode {
     case .rewrite:
       throw VoiceError("改写需要选中文字。")
@@ -1525,13 +1529,25 @@ actor Writer {
       // Output stays in the spoken language. Only normal dictation gets the
       // terminal punctuation rule; translation and selected edits keep theirs.
       if DictationDraft.isLiteralInstruction(raw.text) {
-        return SpeechTextPolicy.finishDictation(raw.text, source: raw.text, language: raw.language)
+        let finished = SpeechTextPolicy.finishDictation(raw.text, source: raw.text, language: raw.language)
+        guard SpeechTextPolicy.hasSpokenContent(finished) else { throw VoiceError("没有听到清晰的人声。") }
+        return finished
       }
       let text = try await complete(
         DictationDraft.message(raw.text, hints: hints), DictationDraft.instructions,
         maxTokens: min(8192, max(96, raw.text.utf8.count * 2)), fixedSystemPrompt: true,
         draftSourceText: raw.text)
-      return SpeechTextPolicy.finishDictation(text, source: raw.text, language: raw.language)
+      var finished = SpeechTextPolicy.finishDictation(text, source: raw.text, language: raw.language)
+      let hinted = SpeechTextPolicy.hintedTerms(from: hints)
+      if !hinted.isEmpty,
+        SpeechTextPolicy.isDictionaryEchoCandidate(finished, terms: hinted),
+        !SpeechTextPolicy.isDictionaryEchoCandidate(raw.text, terms: hinted),
+        !SpeechTextPolicy.unbiasedCorroborates(finished, unbiased: raw.text)
+      {
+        finished = SpeechTextPolicy.finishDictation(raw.text, source: raw.text, language: raw.language)
+      }
+      guard SpeechTextPolicy.hasSpokenContent(finished) else { throw VoiceError("没有听到清晰的人声。") }
+      return finished
     }
   }
 

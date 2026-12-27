@@ -77,7 +77,7 @@ Benchmark 执行规范与跨版本参数对比总账见 [Benchmark Agent 执行�
 
 在 `docs/releases/X.Y.Z.md` 写下该版本面向用户的中文更新记录。打包时也可通过 `YUJI_RELEASE_SUMMARY` 提供这段 Markdown。更新窗口与 GitHub Release 共用签名更新源中的同一份记录。
 
-将修改合并到 main 后，给对应提交创建并推送 vX.Y.Z 标签。GitHub Actions 在 Apple Silicon 运行器上构建，先用 Developer ID 签名语记 App，提交 Apple 公证并附上票据。安装镜像和应用内更新包使用同一个已公证的 App。
+将修改合并到 main 后，给对应提交创建并推送 vX.Y.Z 标签。发布工作流在本地 Apple Silicon `self-hosted` 运行器（`[self-hosted, macOS, ARM64]`）上构建，先用临时钥匙串加载 Developer ID 证书并签名语记 App（保留本机原有钥匙串列表并在任务结束后清理临时钥匙串），提交 Apple 公证并附上票据。安装镜像和应用内更新包使用同一个已公证的 App。
 
 发布时，`make_dmg.sh` 通过 `YUJI_RELEASE_DMG=1` 为 DMG 单独签名、公证并附上票据。流程检查镜像的签名身份、系统评估结果和完整性，再挂载镜像核对 Applications 链接、应用签名、公证票据、架构、内置运行环境和模型清单。镜像不含模型权重。所有校验通过后才计算最终 SHA-256，并在上传前再次检查票据和系统评估结果。本地开发可以不带发布参数制作未签名的测试镜像。
 

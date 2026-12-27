@@ -9,6 +9,9 @@ requirement="anchor apple generic and identifier \"$bundle_id\" and certificate 
 
 helper="$app/Contents/Helpers/YujiPython.app"
 sign=(/usr/bin/codesign --force --sign "$identity")
+if [[ -n "${YUJI_SIGN_KEYCHAIN:-}" ]]; then
+  sign+=(--keychain "$YUJI_SIGN_KEYCHAIN")
+fi
 if [[ -n "$team" ]]; then
   [[ "$team" =~ ^[A-Z0-9]{10}$ && "$identity" != "-" ]]
   sign+=(--options runtime --timestamp)

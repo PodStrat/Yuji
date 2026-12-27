@@ -14,10 +14,33 @@ final class SpeechActivity: NSObject, SNResultsObserving {
     super.init()
   }
 
-  static func containsSpeech(in samples: [Float]) async throws -> Bool {
+  static func hasActiveSignal(in samples: [Float]) -> Bool {
     guard samples.count >= 1600 else { return false }
     let peak = vDSP.maximumMagnitude(samples)
     guard peak > 0.003 else { return false }
+    return peakWindowRMS(in: samples) > 0.001
+  }
+
+  private static func peakWindowRMS(in samples: [Float]) -> Float {
+    let window = 1600
+    let hop = 800
+    var best: Float = 0
+    samples.withUnsafeBufferPointer { buf in
+      guard let base = buf.baseAddress else { return }
+      var pos = 0
+      while pos + window <= samples.count {
+        var rms: Float = 0
+        vDSP_rmsqv(base.advanced(by: pos), 1, &rms, vDSP_Length(window))
+        if rms > best { best = rms }
+        pos += hop
+      }
+    }
+    return best
+  }
+
+  static func containsSpeech(in samples: [Float]) async throws -> Bool {
+    guard hasActiveSignal(in: samples) else { return false }
+    let peak = vDSP.maximumMagnitude(samples)
 
     let sampleRate = 16_000
     let window = sampleRate / 2
@@ -33,8 +56,8 @@ final class SpeechActivity: NSObject, SNResultsObserving {
     let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(length))!
     buffer.frameLength = buffer.frameCapacity
     let channel = buffer.floatChannelData![0]
-    // Boost quiet microphones for the classifier only. ASR receives the original samples.
-    var gain = max(1, 0.1 / peak)
+    // Boost quiet microphones for the classifier only, capped so room noise is not mistaken for whispers.
+    var gain = min(16, max(1, 0.1 / peak))
     vDSP_vsmul(samples, 1, &gain, channel, 1, vDSP_Length(samples.count))
     channel.advanced(by: samples.count).initialize(repeating: 0, count: length - samples.count)
     if shortUtterance {
