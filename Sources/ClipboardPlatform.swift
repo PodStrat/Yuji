@@ -649,7 +649,7 @@ enum ClipboardPlatformDetector {
       let options: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceCreateThumbnailWithTransform: true,
-        kCGImageSourceThumbnailMaxPixelSize: 320,
+        kCGImageSourceThumbnailMaxPixelSize: 640,
       ]
       debugThumbnailBuildCount += 1
       guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {

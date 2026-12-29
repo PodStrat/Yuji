@@ -264,6 +264,19 @@ import Foundation
     try check(manager.copyEntry(imgEntry, asPlainText: false, showNotice: false), "Image copy back failed")
     try check(board.data(forType: .png) == largePNG, "Restored PNG bytes differ")
 
+    // Retina thumbnail resolution check (960x540 -> max pixel dimension == 640)
+    let retinaPNG = makeLargePNG(width: 960, height: 540)
+    let retinaThumbData = ClipboardPlatformDetector.makeThumbnailPNG(from: [
+      CapturedRepresentation(itemIndex: 0, typeOrder: 0, uti: "public.png", data: retinaPNG)
+    ])
+    guard let retinaThumbData,
+      let retinaThumbRep = NSBitmapImageRep(data: retinaThumbData)
+    else {
+      throw ClipboardError("Failed to create 640px Retina thumbnail")
+    }
+    let retinaMaxDim = max(retinaThumbRep.pixelsWide, retinaThumbRep.pixelsHigh)
+    try check(retinaMaxDim == 640, "Expected Retina thumbnail max dimension 640, got \(retinaMaxDim)")
+
     // 4. Yuji voice recording + post-correction update
     guard let voiceEntry = manager.recordVoice(
       text: "帮我把雨记的剪贴板打开。",
