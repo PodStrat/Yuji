@@ -39,8 +39,8 @@
     </style>
     <!-- Asset URLs use the first 12 hex digits of each file's SHA-256. -->
     <link rel="icon" href="assets/icon.svg?v=aa9b7f2c9d9e" type="image/svg+xml" />
-    <link rel="stylesheet" href="site.css?v=6963583884a1" />
-    <script defer src="site.js?v=917f57eed640"></script>
+    <link rel="stylesheet" href="site.css?v=c3380d2ae087" />
+    <script defer src="site.js?v=bc0858c5aee7"></script>
   </head>
   <body id="top">
     <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -117,10 +117,11 @@
             <canvas class="ribbons" aria-hidden="true"></canvas>
             <div class="bar-host" aria-label="语音浮窗演示" role="group"></div>
             <div class="clip-sample" aria-hidden="true" hidden>
-              <div class="clip-item">
-                <span class="clip-icon"><svg class="icon" viewBox="0 0 16 16"><path d="M1 3h14M1 6.5h9M1 10h14M1 13.5h8"/></svg></span>
-                <div>西岸美术馆<small>地图<time><span>12月12日 </span>14:04</time></small></div>
-                <span class="clip-status"><svg class="icon"><use href="#i-return" /></svg><svg class="icon"><use href="#i-check" /></svg></span>
+              <span class="clip-sample-action"><span class="clip-sample-paste">↵ 粘贴</span><svg class="icon clip-sample-done"><use href="#i-check" /></svg></span>
+              <div class="clip-sample-card">
+                <span class="clip-kbd">⌘2</span>
+                <strong>西岸美术馆</strong>
+                <small>地图</small>
               </div>
             </div>
           </div>
@@ -128,15 +129,8 @@
             <div class="example" data-name="dictation">
               <p class="spoken">你说</p>
               <div class="lines">
-                <p class="prompt">“明天下午三点，不对，四点在楼下见。”</p>
+                <p class="prompt">“明天下午四点在楼下见。”</p>
                 <p class="answer">明天下午四点在楼下见。</p>
-              </div>
-            </div>
-            <div class="example" data-name="files" hidden>
-              <p class="spoken">选中「报名表.csv」，你说</p>
-              <div class="lines">
-                <p class="prompt">“把这份报名表转成 Excel。”</p>
-                <p class="answer"><a href="#files">已另存为「报名表 - 处理后.xlsx」<svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></a></p>
               </div>
             </div>
             <div class="example" data-name="translate" hidden>
@@ -146,6 +140,13 @@
                 <p class="answer" lang="en">See you downstairs tomorrow at 4 p.m.</p>
               </div>
             </div>
+            <div class="example" data-name="clipboard" hidden>
+              <p class="spoken">呼出悬浮剪贴板卡片</p>
+              <div class="lines">
+                <p class="prompt">选中「西岸美术馆」，按回车或 ⌘2 直接粘贴。</p>
+                <p class="answer">四点，在西岸美术馆</p>
+              </div>
+            </div>
             <div class="example" data-name="rewrite" hidden>
               <p class="spoken">选中「四点在楼下见」，你说</p>
               <div class="lines">
@@ -153,11 +154,11 @@
                 <p class="answer">四点在楼下见，方便吗？</p>
               </div>
             </div>
-            <div class="example" data-name="clipboard" hidden>
-              <p class="spoken">在剪贴板搜索「西岸」</p>
+            <div class="example" data-name="files" hidden>
+              <p class="spoken">选中两张图片，你说</p>
               <div class="lines">
-                <p class="prompt">找到「西岸美术馆」，粘贴到消息里。</p>
-                <p class="answer">四点，在西岸美术馆</p>
+                <p class="prompt">“把这两张图片上下拼成一张长图。”</p>
+                <p class="answer"><a href="#files">已另存为「清晨 - 处理后.png」<svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></a></p>
               </div>
             </div>
             <p class="cancelled" role="status" hidden>已取消演示</p>
@@ -165,10 +166,10 @@
           <div class="hero-controls" hidden>
             <div class="modes" role="group" aria-label="选择功能">
               <button type="button" aria-pressed="true">听写</button>
-              <button type="button" aria-pressed="false">处理文件</button>
               <button type="button" aria-pressed="false">翻译</button>
-              <button type="button" aria-pressed="false">文字改写</button>
               <button type="button" aria-pressed="false">剪贴板</button>
+              <button type="button" aria-pressed="false">文字改写</button>
+              <button type="button" aria-pressed="false">处理文件</button>
             </div>
           </div>
         </div>
@@ -181,76 +182,37 @@
             <div class="category">
               <svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg> 语音听写 <span lang="en">Dictation</span>
             </div>
-            <h2 id="title-dictation"><span>说错了，</span><br /><span>接着说就好。</span></h2>
+            <h2 id="title-dictation"><span>话音刚落，</span><br /><span>字已到光标处。</span></h2>
+            <p>专为 Apple 芯片优化，MLX 与 CoreML 本地加速。无需云端等待，说完即刻写入，轻量常驻低占用。</p>
+            <dl class="perf-metrics" aria-label="Mac 本机听写实测耗时">
+              <div><dt>按下即唤起</dt><dd>51<span>ms</span></dd></div>
+              <div><dt>说完即成稿</dt><dd>0.26<span>s</span></dd></div>
+              <div><dt>本机离线运行</dt><dd>100<span>%</span></dd></div>
+            </dl>
+            <small class="perf-footnote">* Apple M5 本机热态听写实测中位耗时</small>
           </div>
-          <figure class="demo" data-step="2" data-durations="3700,1260,2800" aria-label="听写时改口演示">
+          <figure class="demo" data-step="2" data-durations="3000,720,2800" aria-label="Mac 本地高速语音听写演示">
             <div class="scene scene-dictation text-scene">
               <div class="voice-quote">
                 <span class="speaker"><svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg>你说</span>
-                <p class="demo-description">“会议定在<span class="slip">周四</span>下午三点，<span class="correction">不对，改到周五。</span>”</p>
+                <p class="demo-description">“周五下午三点在会议室同步进度，请带上测试结果。”</p>
               </div>
               <div class="window memo">
                 <div class="window-bar"><span class="traffic" aria-hidden="true"><i></i><i></i><i></i></span><svg class="icon"><use href="#i-note"/></svg> 备忘录</div>
                 <div class="paper">
                   <b>下次碰面</b>
-                  <p><span class="typed">会议定在<mark>周五</mark>下午三点。</span><i class="caret"></i></p>
+                  <p><span class="typed">周五下午三点在会议室同步进度，请带上测试结果。</span><i class="caret"></i></p>
                 </div>
               </div>
               <div class="bar-host">
-                <span class="delivery-note"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>已写入备忘录</span>
+                <span class="delivery-note"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>本地离线识别 · 已写入备忘录</span>
               </div>
             </div>
             <figcaption>
               <span class="step-list">
                 <button type="button" class="step s0"><i></i>开口说</button>
-                <button type="button" class="step s1"><i></i>整理</button>
-                <button type="button" class="step s2"><i></i>写入</button>
-              </span>
-            </figcaption>
-          </figure>
-        </div>
-      </section>
-      <section id="files" class="chapter" aria-labelledby="title-files">
-        <div class="wrap chapter-layout">
-          <div class="chapter-copy">
-            <div class="category">
-              <svg class="icon" aria-hidden="true"><use href="#i-file"/></svg> 处理文件 <span lang="en">Files</span>
-            </div>
-            <h2 id="title-files"><span>怎么处理，</span><br /><span>由你说了算。</span></h2>
-            <p>选好文件，用自己的话说出处理规则。结果另存，原件保留。</p>
-            <div class="task-examples" role="group" aria-label="切换文件处理示例" hidden>
-              <span>示例</span><strong aria-live="polite">转换表格</strong>
-              <button class="previous" type="button" aria-label="上一个示例"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="m12 5-5 5 5 5"/></svg></button>
-              <button class="next" type="button" aria-label="下一个示例"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="m8 5 5 5-5 5"/></svg></button>
-            </div>
-          </div>
-          <figure class="demo file-demo" data-step="2" data-durations="3520,5550,3000" aria-label="语音处理文件演示">
-            <div class="scene scene-files">
-              <div class="voice-quote">
-                <span class="speaker"><svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg>你说</span>
-                <p class="demo-description" aria-live="polite"><span>“把报名表转成 Excel，</span><span>保留表头和每一行内容。”</span></p>
-              </div>
-              <div class="finder">
-                <div class="finder-head">
-                  <span class="traffic" aria-hidden="true"><i></i><i></i><i></i></span><svg class="icon" viewBox="0 0 28 16"><path d="m8 2-6 6 6 6m12-12 6 6-6 6"/></svg>
-                  工作资料
-                  <svg class="icon" viewBox="0 0 20 20"><path d="M2 2h6v6H2zM12 2h6v6h-6zM2 12h6v6H2zM12 12h6v6h-6z"/></svg>
-                  <svg class="icon"><use href="#i-search" /></svg>
-                </div>
-                <div class="finder-grid">
-                  <div><i data-format="csv"></i><span>报名表.csv</span></div>
-                  <div class="file-result"><i data-format="xlsx"></i><span>报名表 - <b>处理后.xlsx</b></span></div>
-                </div>
-              </div>
-              <div class="bar-host">
-                <span class="delivery-note"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>已另存为 Excel，表头和数据都保留</span></span>
-              </div>
-            </div>
-            <figcaption>
-              <span class="step-list">
-                <button type="button" class="step s0"><i></i>选中文件</button>
-                <button type="button" class="step s1"><i></i>处理与核对</button>
-                <button type="button" class="step s2"><i></i>另存结果</button>
+                <button type="button" class="step s1"><i></i>本地识别</button>
+                <button type="button" class="step s2"><i></i>即刻写入</button>
               </span>
             </figcaption>
           </figure>
@@ -289,6 +251,76 @@
                 <button type="button" class="step s0"><i></i>中文口述</button>
                 <button type="button" class="step s1"><i></i>翻译</button>
                 <button type="button" class="step s2"><i></i>写入邮件</button>
+              </span>
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+      <section id="clipboard" class="chapter" aria-labelledby="title-clipboard">
+        <div class="wrap chapter-layout">
+          <div class="chapter-copy">
+            <div class="category">
+              <svg class="icon" aria-hidden="true"><use href="#i-clip" /></svg> 剪贴板历史
+              <span lang="en">Clipboard</span>
+            </div>
+            <h2 id="title-clipboard"><span>刚才复制的，</span><br /><span>再贴一次。</span></h2>
+            <p>右侧无边框悬浮卡片，自动呈现图片、文件、色值与语记成稿，支持 ⌘1–⌘9 直接粘贴。</p>
+          </div>
+          <figure class="demo" data-step="1" data-durations="2200,2300,2200" aria-label="右侧悬浮剪贴板卡片演示">
+            <div class="scene scene-clipboard" aria-hidden="true">
+              <div class="clip-chat">
+                <div class="clip-chat-title"><span class="traffic" aria-hidden="true"><i></i><i></i><i></i></span>林安</div>
+                <p>周六的票买好啦。</p>
+                <p>几点，在哪儿碰头？</p>
+                <div class="clip-entry"><span>四点，在<span class="clip-insert">西岸美术馆</span><i class="caret"></i></span></div>
+              </div>
+              <div class="clip-stack">
+                <div class="clip-row clip-recent">
+                  <span class="clip-actions"><span class="clip-paste-pill">↵ 粘贴</span></span>
+                  <div class="clip-card-stack-wrap">
+                    <div class="clip-card clip-card-file">
+                      <span class="clip-kbd">⌘1</span>
+                      <span class="clip-doc-icon"><svg class="icon"><use href="#i-file" /></svg></span>
+                      <div class="clip-file-meta">
+                        <strong>展览手册.pdf</strong>
+                        <small><span class="clip-chip">共 2 个文件</span><span>西岸路线.pdf</span></small>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="clip-row clip-match">
+                  <span class="clip-actions"><span class="clip-paste-pill">↵ 粘贴</span></span>
+                  <div class="clip-card clip-card-text">
+                    <span class="clip-kbd">⌘2</span>
+                    <div class="clip-card-body">西岸美术馆</div>
+                    <small>地图</small>
+                  </div>
+                </div>
+                <div class="clip-row">
+                  <div class="clip-card clip-card-image">
+                    <img src="assets/coast.svg?v=085e26ffe5c6" alt="" width="240" height="160" />
+                    <span class="clip-dim-badge">1440×960</span>
+                  </div>
+                </div>
+                <div class="clip-row">
+                  <div class="clip-card clip-card-voice">
+                    <div class="clip-card-body">西岸有咖啡店吗？</div>
+                    <small>语记 · 听写 → 信息</small>
+                  </div>
+                </div>
+                <div class="clip-row clip-card-compact">
+                  <div class="clip-card clip-card-color">
+                    <i class="clip-swatch"></i><span>#0B604A</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <figcaption>
+              <span class="demo-description sr-only">呼出右侧无边框悬浮剪贴板卡片，选中「西岸美术馆」，按回车或 ⌘2 即可粘贴回消息草稿。</span>
+              <span class="step-list">
+                <button type="button" class="step s0"><i></i>呼出悬浮卡</button>
+                <button type="button" class="step s1"><i></i>选中卡片</button>
+                <button type="button" class="step s2"><i></i><span>一键粘贴</span></button>
               </span>
             </figcaption>
           </figure>
@@ -336,80 +368,6 @@
           </figure>
         </div>
       </section>
-      <section id="clipboard" class="chapter" aria-labelledby="title-clipboard">
-        <div class="wrap chapter-layout">
-          <div class="chapter-copy">
-            <div class="category">
-              <svg class="icon" aria-hidden="true"><use href="#i-clip" /></svg> 剪贴板历史
-              <span lang="en">Clipboard</span>
-            </div>
-            <h2 id="title-clipboard"><span>刚才复制的，</span><br /><span>再贴一次。</span></h2>
-            <p>找回文字、图片和文件，粘贴或复制。</p>
-          </div>
-          <figure class="demo" data-step="0" data-durations="2400,2200,2100" aria-label="剪贴板历史演示">
-            <div class="scene scene-clipboard" aria-hidden="true">
-              <div class="clip-chat">
-                <div class="clip-chat-title"><span class="traffic" aria-hidden="true"><i></i><i></i><i></i></span>林安</div>
-                <p>周六的票买好啦。</p>
-                <p>几点，在哪儿碰头？</p>
-                <div class="clip-entry"><span>四点，在<span class="clip-insert">西岸美术馆</span><i class="caret"></i></span></div>
-              </div>
-              <div class="clip-panel">
-                <div class="clip-search">
-                  <svg class="icon"><use href="#i-search" /></svg>
-                  <span class="clip-placeholder">搜索剪贴板</span>
-                  <span class="clip-query">西岸<i class="caret"></i></span>
-                  <svg class="icon clip-clear" viewBox="0 0 16 16">
-                    <circle cx="8" cy="8" r="7" fill="currentColor" stroke="none"/><path stroke="currentColor" d="M5.5 5.5l5 5m0-5-5 5"/>
-                  </svg>
-                  <svg class="icon clip-close" viewBox="0 0 16 16"><path d="M4 4l8 8m0-8-8 8" /></svg>
-                </div>
-                <div class="clip-list">
-                  <div class="clip-item clip-recent">
-                    <span class="clip-icon"><svg class="icon"><use href="#i-file" /></svg></span>
-                    <div>展览手册.pdf<small><span>访达</span><time>12月12日 14:06</time></small></div>
-                  </div>
-                  <div class="clip-item clip-match">
-                    <span class="clip-icon"><svg class="icon" viewBox="0 0 16 16"><path d="M1 3h14M1 6.5h9M1 10h14M1 13.5h8"/></svg></span>
-                    <div>西岸美术馆<small><span>地图</span><time>12月12日 14:04</time></small></div>
-                  </div>
-                  <div class="clip-item">
-                    <span class="clip-icon"><svg class="icon"><use href="#i-file" /></svg></span>
-                    <div>西岸看展路线.pdf<small><span>访达</span><time>12月12日 13:52</time></small></div>
-                  </div>
-                  <div class="clip-item">
-                    <span class="clip-icon"><svg class="icon"><use href="#i-wave" /></svg></span>
-                    <div>西岸有咖啡店吗？<small><span>语记 · 听写 → 信息</span><time>12月12日 13:49</time></small></div>
-                  </div>
-                  <div class="clip-item">
-                    <span class="clip-icon"><svg class="icon" viewBox="0 0 16 16"><path d="M1 3h14M1 6.5h9M1 10h14M1 13.5h8"/></svg></span>
-                    <div>西岸艺术中心<small><span>Safari</span><time>12月12日 13:27</time></small></div>
-                  </div>
-                  <div class="clip-item clip-unrelated">
-                    <span class="clip-icon"><svg class="icon"><use href="#i-wave" /></svg></span>
-                    <div>记得带上相机。<small><span>语记 · 听写 → 备忘录</span><time>12月12日 13:18</time></small></div>
-                  </div>
-                  <span class="clip-action">
-                    <svg class="icon" viewBox="0 0 16 16"><path d="M14 3v5H2m4-4-4 4 4 4"/></svg>
-                  </span>
-                </div>
-                <div class="clip-hints">
-                  <span>↑↓ 选择</span><span class="clip-return">↵ 粘贴</span>
-                  <span class="clip-placeholder">Esc 关闭</span><span class="clip-query">Esc 清除搜索</span>
-                </div>
-              </div>
-            </div>
-            <figcaption>
-              <span class="demo-description sr-only">在剪贴板搜索「西岸」，选中「西岸美术馆」。按回车，地点就会贴回消息草稿。</span>
-              <span class="step-list">
-                <button type="button" class="step s0"><i></i>打开历史</button>
-                <button type="button" class="step s1"><i></i>搜索西岸</button>
-                <button type="button" class="step s2"><i></i><span>回车粘贴</span></button>
-              </span>
-            </figcaption>
-          </figure>
-        </div>
-      </section>
       <section id="dictionary" class="chapter" aria-labelledby="title-dictionary">
         <div class="wrap chapter-layout">
           <div class="chapter-copy">
@@ -430,7 +388,6 @@
                   <span><svg class="icon" viewBox="0 0 24 24"><rect x="1" y="5" width="22" height="15" rx="2"/><path d="M5 9h.5m4 0h.5m4 0h.5m4 0h.5m-14 3.6h.5m4 0h.5m4 0h.5m4 0h.5M7 16h10"/></svg>快捷键</span>
                   <b>语音工具</b>
                   <span><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v12m-5-5 5 5 5-5"/></svg>模型管理</span>
-                  <span><svg class="icon" viewBox="0 0 24 24"><path d="M3 6 12 2l9 4v12l-9 4-9-4Zm0 0 9 4 9-4m-9 4v12M7.5 4 16.5 8v5"/></svg>脚本扩展</span>
                   <span class="current"><svg class="icon" viewBox="0 0 24 24"><path d="M6 18H20V2H7Q4 2 4 5v15q0 2 3 2h13M4 20q0-2 2-2M9 2v16"/></svg>个人词典</span>
                   <b>历史记录</b>
                   <span><svg class="icon"><use href="#i-clip"/></svg>剪贴板历史</span>
@@ -473,6 +430,53 @@
                 <button type="button" class="step s0"><i></i>输入词条</button>
                 <button type="button" class="step s1"><i></i>添加</button>
                 <button type="button" class="step s2"><i></i>核对拼写</button>
+              </span>
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+      <section id="files" class="chapter" aria-labelledby="title-files">
+        <div class="wrap chapter-layout">
+          <div class="chapter-copy">
+            <div class="category">
+              <svg class="icon" aria-hidden="true"><use href="#i-file"/></svg> 处理文件 <span lang="en">Files</span>
+            </div>
+            <h2 id="title-files"><span>简单处理，</span><br /><span>一键解决。</span></h2>
+            <p>拼接两张图片、压缩图片大小或转换格式，选中文件直接说就行。结果另存，原件保留。</p>
+            <div class="task-examples" role="group" aria-label="切换文件处理示例" hidden>
+              <span>示例</span><strong aria-live="polite">拼接图片</strong>
+              <button class="previous" type="button" aria-label="上一个示例"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="m12 5-5 5 5 5"/></svg></button>
+              <button class="next" type="button" aria-label="下一个示例"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="m8 5 5 5-5 5"/></svg></button>
+            </div>
+          </div>
+          <figure class="demo file-demo" data-step="2" data-durations="3520,5550,3000" aria-label="语音处理文件演示">
+            <div class="scene scene-files">
+              <div class="voice-quote">
+                <span class="speaker"><svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg>你说</span>
+                <p class="demo-description" aria-live="polite"><span>“把这两张图片上下拼接，</span><span>合成一张长图。”</span></p>
+              </div>
+              <div class="finder">
+                <div class="finder-head">
+                  <span class="traffic" aria-hidden="true"><i></i><i></i><i></i></span><svg class="icon" viewBox="0 0 28 16"><path d="m8 2-6 6 6 6m12-12 6 6-6 6"/></svg>
+                  工作资料
+                  <svg class="icon" viewBox="0 0 20 20"><path d="M2 2h6v6H2zM12 2h6v6h-6zM2 12h6v6H2zM12 12h6v6h-6z"/></svg>
+                  <svg class="icon"><use href="#i-search" /></svg>
+                </div>
+                <div class="finder-grid">
+                  <div><i data-format="png" data-preview="morning"></i><span>清晨.png</span></div>
+                  <div><i data-format="png" data-preview="day"></i><span>海湾.png</span></div>
+                  <div class="file-result"><i data-format="png" data-preview="stack"></i><span>清晨 - <b>处理后.png</b></span></div>
+                </div>
+              </div>
+              <div class="bar-host">
+                <span class="delivery-note"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>已将两张图片上下拼接为长图</span></span>
+              </div>
+            </div>
+            <figcaption>
+              <span class="step-list">
+                <button type="button" class="step s0"><i></i>选中文件</button>
+                <button type="button" class="step s1"><i></i>处理与核对</button>
+                <button type="button" class="step s2"><i></i>另存结果</button>
               </span>
             </figcaption>
           </figure>

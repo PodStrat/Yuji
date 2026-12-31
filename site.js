@@ -78,17 +78,18 @@ function createRibbons(canvas) {
 
 // Keep the Finder preview, file task and saved result in sync.
 const fileExamples = {
-  sheet: {
-    inputs: ["报名表.csv"], extension: "xlsx", size: "18 KB",
-    command: "把报名表转成 Excel，保留表头和每一行内容。", receipt: "已另存为 Excel，表头和数据都保留"
-  },
-  notes: {
-    inputs: ["上午.txt", "下午.txt"], extension: "txt", size: "12 KB",
-    command: "把两份会议记录合成一份，按顺序换行。", receipt: "已将两份记录合为一份文档"
+  stitch: {
+    inputs: ["清晨.png", "海湾.png"], previews: ["morning", "day"], resultPreview: "stack",
+    extension: "png", size: "312 KB",
+    command: "把这两张图片上下拼接，合成一张长图。", receipt: "已将两张图片上下拼接为长图"
   },
   photo: {
     inputs: ["风景.png"], extension: "jpg", size: "142 KB",
     command: "把照片转成 JPG，压到 150 KB 以下。", receipt: "已另存为 JPG，大小为 142 KB"
+  },
+  sheet: {
+    inputs: ["报名表.csv"], extension: "xlsx", size: "18 KB",
+    command: "把报名表转成 Excel，保留表头和每一行内容。", receipt: "已另存为 Excel，表头和数据都保留"
   }
 };
 for (const sample of Object.values(fileExamples)) {
@@ -102,8 +103,10 @@ function setupFileExamples(chapter, reset) {
   function choose(key) {
     const sample = fileExamples[key];
     host.dataset.example = key;
-    const comma = sample.command.indexOf("，") + 1;
-    const clauses = ["“" + sample.command.slice(0, comma), sample.command.slice(comma) + "”"];
+    const commaIndex = sample.command.indexOf("，");
+    const clauses = commaIndex >= 0
+      ? ["“" + sample.command.slice(0, commaIndex + 1), sample.command.slice(commaIndex + 1) + "”"]
+      : ["“" + sample.command + "”"];
     caption.replaceChildren(...clauses.map(words => {
       const clause = document.createElement("span");
       clause.textContent = words;
@@ -111,10 +114,12 @@ function setupFileExamples(chapter, reset) {
     }));
     host.querySelector(".delivery-note span").textContent = sample.receipt;
     const files = [...sample.inputs, sample.output];
-    grid.replaceChildren(...files.map(file => {
+    grid.replaceChildren(...files.map((file, i) => {
       const item = document.createElement("div");
       const icon = document.createElement("i");
       icon.dataset.format = file.split(".").pop();
+      const preview = file === sample.output ? sample.resultPreview : sample.previews?.[i];
+      if (preview) icon.dataset.preview = preview;
       const label = document.createElement("span");
       if (file === sample.output) {
         item.className = "file-result";
@@ -340,19 +345,22 @@ function createBar(host, withTasks = false) {
     ring.setAttribute("transform", `translate(${width / 2} ${recordHeight / 2})`);
   }
 
-  function drawProgress(t, fold, file, reduced) {
+  function drawProgress(t, fold, file, reduced, deliveryMs) {
     // VoiceJourney stops at the confirmed stage. A file command hands off
     // directly to the task panel, without a premature completion check.
-    const position = .55 * smooth((t - 210) / 240) + .10 * smooth((t - 510) / 240)
-      + (file ? 0 : .23 * smooth((t - 940) / 240));
+    const scale = deliveryMs / delivery;
+    const arrivalMs = deliveryMs + Math.round(140 * scale);
+    const position = .55 * smooth((t - 210 * scale) / (240 * scale))
+      + .10 * smooth((t - 510 * scale) / (240 * scale))
+      + (file ? 0 : .23 * smooth((t - 940 * scale) / (240 * scale)));
     const start = Math.max(.08, position);
-    const progress = file ? start : start + (1 - start) * smooth((t - delivery) / 140);
+    const progress = file ? start : start + (1 - start) * smooth((t - deliveryMs) / (140 * scale));
     ring.style.opacity = smooth((fold - .25) / .55);
     arc.setAttribute("stroke-dasharray", (2 * Math.PI * 9.5 * progress) + " 60");
-    const age = t - arrival;
+    const age = t - arrivalMs;
     const rise = smooth(age / 110), settle = smooth((age - 110) / 110);
-    const scale = reduced ? 1 : .35 + .81 * rise - .16 * settle;
-    check.setAttribute("transform", "scale(" + scale + ")");
+    const scaleCheck = reduced ? 1 : .35 + .81 * rise - .16 * settle;
+    check.setAttribute("transform", "scale(" + scaleCheck + ")");
     check.style.opacity = file ? 0 : smooth(age / 60);
   }
 
@@ -374,13 +382,14 @@ function createBar(host, withTasks = false) {
     });
   }
 
-  return (name, elapsed, listen, reduced = false) => {
+  return (name, elapsed, listen, reduced = false, deliveryMs = delivery) => {
     const next = voiceModes[name];
     if (next && mode !== next) setMode(next);
     const file = name === "files";
     const t = elapsed - listen;
-    task?.(file ? t - handoff : -1, reduced, fileExamples[host.dataset.example || "sheet"]);
-    const end = file ? handoff : arrival + 440;
+    task?.(file ? t - handoff : -1, reduced, fileExamples[host.dataset.example || "stitch"]);
+    const arrivalMs = deliveryMs + Math.round(140 * deliveryMs / delivery);
+    const end = file ? handoff : arrivalMs + 440;
     bar.hidden = !next || elapsed < 0 || t >= end + 100;
     if (bar.hidden) return;
 
@@ -396,7 +405,7 @@ function createBar(host, withTasks = false) {
     ringCancel.hidden = !file || t < 0 || t >= handoff;
     icon.style.opacity = clamp(2 * listening - 1 - fold);
     drawMeter(Math.min(elapsed, listen), listening);
-    drawProgress(t, fold, file, reduced);
+    drawProgress(t, fold, file, reduced, deliveryMs);
   };
 }
 
@@ -439,7 +448,7 @@ function setupExamples(chapter, demo, reset) {
   if (chapter.id === "files") {
     const choose = setupFileExamples(demo, reset);
     const picker = chapter.querySelector(".task-examples");
-    const examples = [["sheet", "转换表格"], ["notes", "合并文档"], ["photo", "压缩图片"]];
+    const examples = [["stitch", "拼接图片"], ["photo", "压缩图片"], ["sheet", "转换表格"]];
     let index = 0;
     function select(i) {
       index = (i + examples.length) % examples.length;
@@ -541,8 +550,9 @@ function createVoiceDemo(motion) {
     const idle = !stopped && (still || (!automatic && ms === duration));
     clip.hidden = name !== "clipboard";
     const file = name === "files";
+    const barDelivery = name === "dictation" ? 720 : delivery;
     const time = stopped ? -1 : idle ? (file ? result : 1050) : ms;
-    drawBar(name, time, listen, still);
+    drawBar(name, time, listen, still, barDelivery);
     if (host.inert !== (still || stopped)) host.inert = still || stopped;
   }
   const seek = playback(show, motion, 1, render, () => {
@@ -556,9 +566,10 @@ function createVoiceDemo(motion) {
     index = i;
     name = examples[i].dataset.name;
     show.dataset.mode = name;
-    listen = name === "dictation" ? 3300 : 2600;
+    listen = name === "dictation" ? 2400 : 2600;
+    const barDelivery = name === "dictation" ? 720 : delivery;
     result = name === "files" ? listen + handoff + 4200
-      : name === "clipboard" ? 2500 : listen + delivery;
+      : name === "clipboard" ? 2300 : listen + barDelivery;
     duration = result + 3000;
     cancelled.hidden = true;
     stopped = false;
@@ -628,11 +639,12 @@ function createChapter(demo, motion) {
     const progress = (motion.matches || cancelled) ? 1 : (ms - starts[step]) / lengths[step];
     steps[step].style.setProperty("--fraction", clamp(progress));
     if (bar) {
+      const deliveryMs = name === "files" ? delivery : lengths[1];
       const delivered = name === "files" ? ms === duration
-        : ms >= starts[2] + 760;
+        : ms >= starts[2] + (deliveryMs < 1000 ? 520 : 760);
       demo.toggleAttribute("data-delivered", !cancelled && !aborted && delivered);
       const time = cancelled ? -1 : ms;
-      bar(demo.dataset.task || name, time, listen, motion.matches);
+      bar(demo.dataset.task || name, time, listen, motion.matches, deliveryMs);
       const inactive = motion.matches || cancelled || ms === duration;
       if (host.inert !== inactive) host.inert = inactive;
     }
